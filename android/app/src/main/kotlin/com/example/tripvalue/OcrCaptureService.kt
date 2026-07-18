@@ -798,6 +798,12 @@ class OcrCaptureService : Service() {
                             "FARE_IMAGE_ATTEMPT=${attempt + 1}/${fareRects.size} rect=$fareRect result=$detectedFare"
                         )
                         detectedFare?.let(imageFareCandidates::add)
+                        // The first rectangle is the OCR block with generous
+                        // horizontal padding, so a safe result already includes
+                        // every leading fare glyph. Keep the normal fast path.
+                        // Only fall through to tight + product-anchor crops when
+                        // this expanded read fails (the 388.98 -> 88.98 case).
+                        if (attempt == 0 && detectedFare != null) break
                     }
                     val imageFare = selectCompleteFareCandidate(imageFareCandidates)
 
