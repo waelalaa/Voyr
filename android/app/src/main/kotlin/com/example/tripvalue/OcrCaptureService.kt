@@ -784,9 +784,9 @@ class OcrCaptureService : Service() {
                         findFareImageRect(fullResult, forceProductAnchor = true)
                     ).distinctBy { "${it.left}:${it.top}:${it.right}:${it.bottom}" }
 
-                    var imageFare: Double? = null
+                    val imageFareCandidates = mutableListOf<Double>()
                     for ((attempt, fareRect) in fareRects.withIndex()) {
-                        imageFare = ArabicDigitImageReader.detect(
+                        val detectedFare = ArabicDigitImageReader.detect(
                             context = this,
                             source = bitmap,
                             fareRect = fareRect,
@@ -795,10 +795,11 @@ class OcrCaptureService : Service() {
                         )
                         Log.d(
                             "TripValueOCR",
-                            "FARE_IMAGE_ATTEMPT=${attempt + 1}/${fareRects.size} rect=$fareRect result=$imageFare"
+                            "FARE_IMAGE_ATTEMPT=${attempt + 1}/${fareRects.size} rect=$fareRect result=$detectedFare"
                         )
-                        if (imageFare != null) break
+                        detectedFare?.let(imageFareCandidates::add)
                     }
+                    val imageFare = selectCompleteFareCandidate(imageFareCandidates)
 
                     if (imageFare != null) {
                         Log.d(
@@ -3598,9 +3599,40 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         return null
     }
 
+    private fun selectCompleteFareCandidate(values: List<Double>): Double? {
+        val candidates = values.distinct()
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates.first()
+
+        fun centsText(value: Double): String =
+            kotlin.math.round(value * 100.0).toLong().toString()
+
+        // A tight ML Kit box can start after the first Arabic fare glyph while
+        // the wider product-anchor crop still contains it. Prefer the wider
+        // value only when its digit sequence is a strict leading extension of
+        // another independently detected value (388.98 vs 88.98). Unrelated
+        // candidates retain the established crop priority.
+        val complete = candidates.firstOrNull { longer ->
+            val longerText = centsText(longer)
+            candidates.any { shorter ->
+                if (shorter == longer) return@any false
+                val shorterText = centsText(shorter)
+                longerText.length > shorterText.length &&
+                    longerText.endsWith(shorterText)
+            }
+        }
+        val selected = complete ?: candidates.first()
+        Log.d(
+            "TripValueOCR",
+            "FARE_IMAGE_CANDIDATES=$candidates selected=$selected"
+        )
+        return selected
+    }
+
     private fun extractDistances(text: String): List<Double> {
         val normalized = normalizeText(text)
         val result = mutableListOf<Double>()
+        val routeRowResult = mutableListOf<Double>()
 
         fun looksArabicDistance(s: String): Boolean {
             val lower = s.lowercase()
@@ -3657,10 +3689,18 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
 
                 if (fixed in 0.1..500.0) {
                     result.add(fixed)
+                    if (looksArabicDistance(inside)) {
+                        routeRowResult.add(fixed)
+                    }
                 }
             }
 
-        val parenthesizedDistances = result.distinct()
+        val strongRouteDistances = routeRowResult.distinct()
+        val parenthesizedDistances = if (strongRouteDistances.size >= 2) {
+            strongRouteDistances
+        } else {
+            result.distinct()
+        }
 
         if (parenthesizedDistances.size >= 2) {
             // Status/time/rating noise can occasionally look like an extra
