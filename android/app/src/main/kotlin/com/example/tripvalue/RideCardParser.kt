@@ -155,7 +155,7 @@ object RideCardParser {
             .findAll(text)
             .forEach { it.groupValues.getOrNull(1)?.toDoubleOrNull()?.let(values::add) }
 
-        return values.filter { it in 20.0..1500.0 }.maxOrNull()
+        return values.filter { it in 20.0..7000.0 }.maxOrNull()
     }
 
     private fun extractSpatialFare(blocks: List<BlockInfo>, pickup: Double, trip: Double): Double? {
@@ -249,7 +249,9 @@ object RideCardParser {
 
     private fun isProductLine(s: String): Boolean {
         val l = s.lowercase()
-        return l.contains("uberx") || l.contains("5aver") || l.contains("saver")
+        return l.contains("uberx") || l.contains("5aver") || l.contains("saver") ||
+            l.contains("scooter") || l.contains("5c00ter") || l.contains("sc00ter") ||
+            l.contains("intercity")
     }
 
     private fun isPickupDistanceLine(s: String): Boolean {
@@ -326,7 +328,7 @@ object RideCardParser {
             .replace("٣", "3").replace("٤", "4").replace("٥", "5")
             .replace("٦", "6").replace("٧", "7").replace("٨", "8")
             .replace("٩", "9")
-            .replace("٫", ".").replace("،", ".").replace(",", ".")
+            .replace("٬", "").replace("٫", ".").replace("،", ".").replace(",", ".")
             .replace("|", " | ")
             .replace("  ", " ")
             .trim()

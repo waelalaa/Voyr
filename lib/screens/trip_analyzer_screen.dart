@@ -17,6 +17,7 @@ class TripAnalyzerScreen extends StatefulWidget {
 
 class _TripAnalyzerScreenState extends State<TripAnalyzerScreen>
     with WidgetsBindingObserver {
+  final RideHistoryStore _historyStore = RideHistoryStore();
   late Future<_AnalyzerData> future = _load();
 
   @override
@@ -24,6 +25,8 @@ class _TripAnalyzerScreenState extends State<TripAnalyzerScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     languageController.addListener(_onLanguageChanged);
+    AnalyzerSettings.changeNotifier.addListener(_reload);
+    _historyStore.changeNotifier.addListener(_reload);
   }
 
   void _onLanguageChanged() {
@@ -34,7 +37,14 @@ class _TripAnalyzerScreenState extends State<TripAnalyzerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     languageController.removeListener(_onLanguageChanged);
+    AnalyzerSettings.changeNotifier.removeListener(_reload);
+    _historyStore.changeNotifier.removeListener(_reload);
     super.dispose();
+  }
+
+  void _reload() {
+    if (!mounted) return;
+    setState(() => future = _load());
   }
 
   @override
@@ -137,9 +147,9 @@ class _TripAnalyzerScreenState extends State<TripAnalyzerScreen>
                         ),
                         const SizedBox(height: 12),
                         FilledButton.icon(
-                          onPressed: () => Navigator.pushNamed(
-                                  context, '/settings')
-                              .then((_) {
+                          onPressed: () =>
+                              Navigator.pushNamed(context, '/settings')
+                                  .then((_) {
                             if (mounted) {
                               setState(() {
                                 future = _load();

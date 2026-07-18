@@ -35,6 +35,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
 class OcrCaptureService : Service() {
@@ -131,8 +133,38 @@ class OcrCaptureService : Service() {
     )
 
     companion object {
+        private val RESERVATION_DISTANCE_REGEX = Regex(
+            """(\d+(?:\.\d+)?)\s*(?:\u0643\u0644\u0645|\u0643\u0645|km)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val RESERVATION_FARE_REGEX = Regex(
+            """(\d+(?:\.\d+)?)\s*(?:\u062c\s*\.?\s*\u0645|egp)|(?:\u062c\s*\.?\s*\u0645|egp)\s*(\d+(?:\.\d+)?)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ENGLISH_OFFER_FARE_REGEX = Regex(
+            """(?:egp|e6p)\s*([0-9]{1,4}(?:[.,][0-9]{1,2})?)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ENGLISH_OFFER_AWAY_REGEX = Regex(
+            """\d+\s*min(?:s|5)?\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*km\s*\)\s*away""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ENGLISH_OFFER_TRIP_REGEX = Regex(
+            """(\d+)\s*min(?:s|5)?\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*km\s*\)\s*trip""",
+            RegexOption.IGNORE_CASE
+        )
         @Volatile
         private var activeInstance: OcrCaptureService? = null
+
+        fun isDecisionOverlayVisible(): Boolean =
+            activeInstance?.overlayView != null
+
+        fun wasDecisionOverlayRecentlyShown(): Boolean {
+            val service = activeInstance ?: return false
+            val shownAt = service.lastOverlayShownAtMs
+            return shownAt > 0L &&
+                SystemClock.elapsedRealtime() - shownAt <= 15_000L
+        }
 
         fun dismissDecisionOverlay() {
             val service = activeInstance
@@ -141,15 +173,94 @@ class OcrCaptureService : Service() {
                 return
             }
 
-            service.mainHandler.post {
+            val dismissNow: () -> Unit = {
                 service.suppressAndDismissOverlay("uber_action")
                 service.removeOverlay()
                 Log.d("TripValueOCR", "OVERLAY_DISMISSED_BY_UBER_ACTION")
+                val dismissalGeneration = service.overlayGeneration
+                service.mainHandler.postDelayed({
+                    // Never let the safety fallback remove a newer offer that
+                    // appeared immediately after X/Back on the previous card.
+                    if (service.overlayGeneration == dismissalGeneration) {
+                        service.removeOverlay()
+                        Log.d("TripValueOCR", "OVERLAY_DISMISS_FALLBACK")
+                    }
+                }, 80L)
+                Unit
             }
-            service.mainHandler.postDelayed({
-                service.removeOverlay()
-                Log.d("TripValueOCR", "OVERLAY_DISMISS_FALLBACK")
-            }, 80L)
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                dismissNow()
+            } else {
+                service.mainHandler.post(dismissNow)
+            }
+        }
+
+        fun onReservationCardOpened() {
+            val service = activeInstance ?: return
+            service.mainHandler.post {
+                if (service.overlayView != null) {
+                    Log.d("TripValueOCR", "RESERVATION_REOPEN_RESET_SKIPPED_OVERLAY_VISIBLE")
+                    return@post
+                }
+                // The same reservation may legitimately be opened again from
+                // Uber's booking list. Do not make that navigation wait for
+                // the normal duplicate-offer timeout. This only resets the
+                // presentation gate; it does not create or save a ride.
+                service.lastKey = ""
+                service.lastSentAt = 0L
+                service.suppressOverlayUntilMs = 0L
+                service.suppressedFare = Double.NaN
+                service.suppressedPickup = Double.NaN
+                service.suppressedTrip = Double.NaN
+                service.displayedReservationKey = ""
+                service.displayedReservationTrip = null
+                service.reservationMissingFrames = 0
+                Log.d("TripValueOCR", "RESERVATION_REOPEN_GATE_RESET")
+            }
+        }
+
+        fun showReservationFromAccessibility(fare: Double, trip: Double) {
+            val service = activeInstance ?: return
+            if (fare !in 10.0..7_000.0 || trip !in 0.1..500.0) return
+            service.handler.post {
+                service.lastKey = ""
+                service.lastSentAt = 0L
+                service.suppressOverlayUntilMs = 0L
+                service.suppressedFare = Double.NaN
+                service.suppressedPickup = Double.NaN
+                service.suppressedTrip = Double.NaN
+                // The reservation-list event has no payment label. Keep the
+                // badge neutral until the screen OCR/accessibility pass knows
+                // the real method; never flash a Cash/Visa guess.
+                service.paymentDetectionPending = true
+                Log.d(
+                    "TripValueOCR",
+                    "RESERVATION_ACCESSIBILITY_FAST_SHOW fare=$fare trip=$trip"
+                )
+                service.handleParsedRide(
+                    ParsedRide(
+                        fare = fare,
+                        pickup = 0.0,
+                        trip = trip,
+                        requiresSecondFrame = false,
+                        isReservation = true
+                    )
+                )
+            }
+        }
+
+        fun requestFastScanBurst() {
+            val service = activeInstance ?: return
+            val now = SystemClock.elapsedRealtime()
+            // Accessibility can emit dozens of content-change events while
+            // Uber builds one reservation screen. One wake-up is enough; the
+            // regular capture loop owns subsequent frames.
+            if (service.overlayView != null || service.overlayCloseView != null) return
+            if (service.isProcessing || now - service.lastFastScanBurstAtMs < 750L) return
+            service.lastFastScanBurstAtMs = now
+            service.consecutiveNoCardFrames = 0
+            service.handler.post { service.captureAndAnalyze() }
+            Log.d("TripValueOCR", "FAST_SCAN_BURST_REQUESTED_BY_ACCESSIBILITY")
         }
     }
 
@@ -164,9 +275,11 @@ class OcrCaptureService : Service() {
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val handlerThread = HandlerThread("TripValueOcrThread")
     private lateinit var handler: Handler
+    private val ocrCallbackExecutor = Executor { command -> handler.post(command) }
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var isProcessing = false
@@ -180,24 +293,63 @@ class OcrCaptureService : Service() {
     @Volatile
     private var suppressedTrip = Double.NaN
     @Volatile
+    private var suppressedFare = Double.NaN
+    @Volatile
+    private var lastOverlayFare = Double.NaN
+    @Volatile
     private var lastOverlayPickup = Double.NaN
     @Volatile
     private var lastOverlayTrip = Double.NaN
     private var unconfirmedRide: ParsedRide? = null
     private var unconfirmedRideAtMs = 0L
+    private var currentFrameCashPayment = false
+    @Volatile
+    private var lastPaymentCardKey = ""
+    @Volatile
+    private var lastPaymentCardCash: Boolean? = null
+    @Volatile
+    private var consecutiveNoCardFrames = 0
+    @Volatile
+    private var lastFastScanBurstAtMs = 0L
+    @Volatile
+    private var paymentDetectionPending = false
+    @Volatile
+    private var paymentDetectionGeneration = 0L
+    private val paymentReaderBusy = AtomicBoolean(false)
+    private val tesseractIdleReleaseRunnable = Runnable {
+        if (paymentReaderBusy.get()) {
+            scheduleTesseractIdleRelease()
+        } else {
+            TesseractPriceReader.release()
+        }
+    }
+    private var currentFrameTripMinutes: Int? = null
+    private var currentOverlayIsEnglishOffer = false
+    private var currentOverlayIsReservation = false
+    @Volatile
+    private var displayedReservationKey = ""
+    @Volatile
+    private var displayedReservationTrip: Double? = null
+    @Volatile
+    private var reservationMissingFrames = 0
 
     @Volatile
     private var overlayView: View? = null
     @Volatile
     private var overlayCloseView: View? = null
+    @Volatile
+    private var overlayPaymentView: TextView? = null
     private var overlayAutoHideRunnable: Runnable? = null
     private var windowManager: WindowManager? = null
     @Volatile
     private var overlayHoldUntilMs = 0L
     @Volatile
+    private var lastOverlayShownAtMs = 0L
+    @Volatile
     private var overlayGeneration = 0L
     @Volatile
     private var overlayDismissedAtMs = 0L
+    private var overlayMissingCardFrames = 0
     @Volatile
     private var serviceDestroyed = false
 
@@ -213,6 +365,14 @@ class OcrCaptureService : Service() {
         handler = Handler(handlerThread.looper)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "$packageName:ocr-monitor"
+        ).apply {
+            setReferenceCounted(false)
+            acquire()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -263,6 +423,7 @@ class OcrCaptureService : Service() {
         mediaProjectionCallback = object : MediaProjection.Callback() {
             override fun onStop() {
                 Log.d("TripValueOCR", "MediaProjection stopped")
+                if (!serviceDestroyed) showMonitorStoppedNotification()
                 cleanupProjection()
                 stopSelf()
             }
@@ -296,24 +457,38 @@ class OcrCaptureService : Service() {
         handler.postDelayed(object : Runnable {
             override fun run() {
                 captureAndAnalyze()
-                handler.postDelayed(this, 300)
+                handler.postDelayed(
+                    this,
+                    when {
+                        // A reservation details page is static. Watching it
+                        // with full-screen ML Kit every ~120 ms needlessly
+                        // competes with Uber's map while the banner is open.
+                        isDecisionOverlayVisible() && currentOverlayIsReservation -> 650L
+                        isDecisionOverlayVisible() -> 120L
+                        // Full-screen ML Kit competes with Uber's live map for
+                        // memory bandwidth/GPU resources on low-end phones.
+                        // Accessibility wakes us immediately for visible
+                        // offers; this is only the no-signal safety fallback.
+                        // Some Uber card variants emit no useful
+                        // Accessibility event. Keep the fallback responsive
+                        // enough to catch those short-lived offers without
+                        // returning to the old continuous 120 ms scan.
+                        consecutiveNoCardFrames >= 4 -> 550L
+                        else -> 220L
+                    }
+                )
             }
-        }, 250)
+        }, 80)
     }
 
     private fun captureAndAnalyze() {
         if (isProcessing) return
+        if (!MyAccessibilityService.isOcrCaptureForegroundAllowed()) return
 
-        // Keep the decision readable. Starting another capture removes the
-        // overlay, so do not start a new OCR pass during its minimum lifetime.
-        if (SystemClock.elapsedRealtime() < overlayHoldUntilMs) return
-
-        // Never acquire a frame while our own decision banner is visible.
-        // Hide it now and let the next scheduled pass capture a clean frame.
-        if (overlayView != null || overlayCloseView != null) {
-            hideOverlayBeforeOcrCapture("overlay_hold_finished")
-            return
-        }
+        // Keep scanning while the banner is visible. This is the reliable
+        // fallback when Uber emits no Accessibility event for X/Accept. We do
+        // not parse a new ride from these frames; we only verify that the
+        // underlying Uber request card still exists.
 
         val reader = imageReader ?: return
         val image = try {
@@ -333,15 +508,227 @@ class OcrCaptureService : Service() {
                 return
             }
 
-            saveDebugBitmapIfNeeded(bitmap, bitmap)
+            // Once a ride has already been parsed, we only need to know whether
+            // Uber's card is still on screen. Running full-screen OCR here made
+            // X/Accept dismissal wait more than a second on some phones. A
+            // normal offer lives in the lower part of the screen, so monitor a
+            // much smaller bitmap at a faster cadence. Reservation cards keep
+            // the full frame because their layout is taller.
+            if (overlayView != null || overlayCloseView != null) {
+                processOverlayVisibilityFrame(bitmap)
+                return
+            }
 
             recognizer.process(InputImage.fromBitmap(bitmap, 0))
-                .addOnSuccessListener { fullResult ->
+                .addOnSuccessListener(ocrCallbackExecutor) { fullResult ->
                     val fullText = normalizeText(fullResult.text)
+                    val reservationVisible = looksLikeReservationRequest(fullText)
+                    if (reservationVisible) {
+                        reservationMissingFrames = 0
+                    } else {
+                        reservationMissingFrames = (reservationMissingFrames + 1).coerceAtMost(3)
+                        if (reservationMissingFrames >= 2 && displayedReservationKey.isNotEmpty()) {
+                            Log.d(
+                                "TripValueOCR",
+                                "RESERVATION_PRESENTATION_GATE_CLEARED_CARD_GONE key=$displayedReservationKey"
+                            )
+                            displayedReservationKey = ""
+                            displayedReservationTrip = null
+                        }
+                    }
+                    val frameLooksLikeCard =
+                        looksLikeRideRequest(fullText) ||
+                            reservationVisible ||
+                            looksLikeEnglishOfferForVisibility(fullText)
+                    if (frameLooksLikeCard) consecutiveNoCardFrames = 0
+                    if (
+                        frameLooksLikeCard
+                    ) {
+                        saveDebugBitmapIfNeeded(bitmap, bitmap)
+                    }
+                    val paymentGeneration = if (paymentReaderBusy.get()) {
+                        paymentDetectionGeneration
+                    } else {
+                        paymentDetectionGeneration + 1L
+                    }
+                    paymentDetectionGeneration = paymentGeneration
+                    if (!paymentReaderBusy.get()) paymentDetectionPending = false
+                    val ocrCashPayment = detectsCashPayment(fullText)
+                    val accessibilityCashPayment =
+                        MyAccessibilityService.hasCashPaymentOnUberScreen()
+                    val paymentCardKey = Regex("""\d+(?:\.\d+)?""")
+                        .findAll(fullText)
+                        .map { it.value }
+                        .take(8)
+                        .joinToString("|")
+                    if (paymentCardKey != lastPaymentCardKey) {
+                        lastPaymentCardKey = paymentCardKey
+                        lastPaymentCardCash = null
+                    }
+                    currentFrameCashPayment =
+                        ocrCashPayment || accessibilityCashPayment || lastPaymentCardCash == true
+                    val reservationPaymentLayout = looksLikeReservationRequest(fullText)
+                    if (!currentFrameCashPayment &&
+                        lastPaymentCardCash == null &&
+                        (looksLikeRideRequest(fullText) || reservationPaymentLayout)
+                    ) {
+                        detectArabicCashLabelAsync(
+                            bitmap,
+                            fullResult,
+                            paymentGeneration,
+                            reservationPaymentLayout
+                        )
+                    }
+                    currentFrameTripMinutes = extractTripMinutes(fullText)
+                    Log.d(
+                        "TripValueOCR",
+                        "PAYMENT_METHOD_DETECTED=${if (currentFrameCashPayment) "cash" else "electronic"} " +
+                            "ocr=$ocrCashPayment tess=async " +
+                            "accessibility=$accessibilityCashPayment tripMinutes=$currentFrameTripMinutes"
+                    )
                     Log.d("TripValueOCR", fullText)
+
+                    if (overlayView != null || overlayCloseView != null) {
+                        val withoutOwnBanner = stripOwnOverlayLines(fullText)
+                        if (!looksLikeRideRequest(withoutOwnBanner) &&
+                            !looksLikeReservationRequest(withoutOwnBanner) &&
+                            !looksLikeEnglishOfferForVisibility(withoutOwnBanner)) {
+                            overlayMissingCardFrames += 1
+                            Log.d(
+                                "TripValueOCR",
+                                "OVERLAY_OCR_CARD_MISSING_FRAME=$overlayMissingCardFrames"
+                            )
+                            // A parsed banner is only shown after a positively
+                            // identified Uber card. Once the next clean frame
+                            // no longer contains that card, dismiss immediately
+                            // instead of holding the banner for another OCR pass.
+                            // Acceptance is still confirmed separately by the
+                            // accessibility destination-screen checks.
+                            val requiredMissingFrames = when {
+                                // Reservation details are partly covered by
+                                // our top banner, so OCR can miss their header
+                                // even while the booking is still open. Uber
+                                // button events dismiss immediately; this
+                                // threshold only prevents a false OCR close.
+                                currentOverlayIsReservation -> 20
+                                currentOverlayIsEnglishOffer -> 2
+                                else -> 2
+                            }
+                            if (overlayMissingCardFrames >= requiredMissingFrames) {
+                                MyAccessibilityService.onOfferCardGoneConfirmedByOcr()
+                                mainHandler.post {
+                                    suppressAndDismissOverlay("ocr_offer_card_disappeared")
+                                }
+                                Log.d("TripValueOCR", "OVERLAY_OCR_HIDE_CARD_GONE")
+                            }
+                        } else {
+                            overlayMissingCardFrames = 0
+                            Log.d("TripValueOCR", "OVERLAY_OCR_CARD_STILL_VISIBLE")
+                        }
+                        isProcessing = false
+                        bitmap.recycle()
+                        return@addOnSuccessListener
+                    }
+
+                    if (looksLikeReservationRequest(fullText)) {
+                        val reservationTrip = extractReservationTrip(fullText)
+                        // Reservation pages can remain open after the banner
+                        // auto-hides. Avoid rerunning the expensive fare digit
+                        // reader for the booking that was already presented.
+                        // Accessibility resets this gate when a booking opens.
+                        if (
+                            displayedReservationKey.isNotEmpty() &&
+                            reservationTrip != null &&
+                            displayedReservationTrip?.let {
+                                kotlin.math.abs(reservationTrip - it) <= 0.05
+                            } == true
+                        ) {
+                            Log.d(
+                                "TripValueOCR",
+                                "RESERVATION_ALREADY_PRESENTED_FAST_SKIP trip=$reservationTrip"
+                            )
+                            isProcessing = false
+                            bitmap.recycle()
+                            return@addOnSuccessListener
+                        }
+                        var reservation = parseReservation(fullText)
+                        if (reservation == null && reservationTrip != null) {
+                            val fareRects = listOfNotNull(
+                                findReservationFareImageRect(
+                                    fullResult,
+                                    bitmap.width,
+                                    bitmap.height
+                                )
+                            )
+                            var imageFare: Double? = null
+                            for ((attempt, fareRect) in fareRects.withIndex()) {
+                                imageFare = ArabicDigitImageReader.detect(
+                                    context = this,
+                                    source = bitmap,
+                                    fareRect = fareRect,
+                                    pickup = 0.0,
+                                    trip = reservationTrip,
+                                    reservationMode = true
+                                )
+                                Log.d(
+                                    "TripValueOCR",
+                                    "RESERVATION_FARE_IMAGE_ATTEMPT=${attempt + 1}/${fareRects.size} rect=$fareRect result=$imageFare"
+                                )
+                                if (imageFare != null) break
+                            }
+                            if (imageFare != null) {
+                                reservation = ParsedRide(
+                                    fare = imageFare,
+                                    pickup = 0.0,
+                                    trip = reservationTrip,
+                                    // The reservation reader is already locked
+                                    // to the dedicated fare and distance rows.
+                                    // Show the decision on the first safe pixel
+                                    // read so short-lived booking cards are not
+                                    // missed while waiting for another frame.
+                                    requiresSecondFrame = false,
+                                    isReservation = true
+                                )
+                            }
+                        }
+                        if (reservation != null) {
+                            Log.d(
+                                "TripValueOCR",
+                                "RESERVATION_PARSED fare=${reservation.fare} trip=${reservation.trip}"
+                            )
+                            showParsedRideAfterCleanCapture(reservation)
+                        } else {
+                            Log.d(
+                                "TripValueOCR",
+                                "RESERVATION_MISSING_VALUE trip=$reservationTrip"
+                            )
+                        }
+                        isProcessing = false
+                        bitmap.recycle()
+                        return@addOnSuccessListener
+                    }
+
+                    // English Uber cards expose three strong textual anchors:
+                    // EGP fare, "(x km) away", and "(x km) trip". Parse that
+                    // layout before the generic Arabic/image path so a Boost+
+                    // amount cannot be mistaken for the fare and the fare
+                    // cannot leak into the distance list on the next frame.
+                    parseEnglishOfferCard(fullText)?.let { englishRide ->
+                        Log.d(
+                            "TripValueOCR",
+                            "FAST_PARSED_ENGLISH_CARD fare=${englishRide.fare} " +
+                                "pickup=${englishRide.pickup} trip=${englishRide.trip} " +
+                                "cash=${englishRide.isCashPayment}"
+                        )
+                        showParsedRideAfterCleanCapture(englishRide)
+                        isProcessing = false
+                        bitmap.recycle()
+                        return@addOnSuccessListener
+                    }
 
                     if (!looksLikeRideRequest(fullText)) {
                         Log.d("TripValueOCR", "FAST_NOT_REQUEST_CARD")
+                        consecutiveNoCardFrames = (consecutiveNoCardFrames + 1).coerceAtMost(20)
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
@@ -502,11 +889,10 @@ class OcrCaptureService : Service() {
                     saveAnchorDebugBitmapIfNeeded(fareBitmap, 1, "fare")
 
                     recognizer.process(InputImage.fromBitmap(fareBitmap, 0))
-                        .addOnSuccessListener { fareResult ->
+                        .addOnSuccessListener(ocrCallbackExecutor) { fareResult ->
                             val fare = VisualPriceReader.detect(fareBitmap, fareResult.text, distances[0], distances[1])
                                 ?: PricePatternReader.detect(fareResult.text, distances[0], distances[1], fareBitmap)
                                 ?: PriceDetector.detectFare(fareBitmap, fareResult.text)
-                                ?: TesseractPriceReader.readFare(this, fareBitmap, distances[0], distances[1])
                                 ?: extractAnchorPrice(fareResult.text)
 
                             if (fare != null && isPlausibleRideValue(fare, distances[0], distances[1])) {
@@ -527,7 +913,7 @@ class OcrCaptureService : Service() {
                             } else {
                                 Log.d(
                                     "TripValueOCR",
-                                    "FAST_PRICE_MISSING distances=$distances"
+                                    "FAST_PRICE_MISSING_RETRY_NEXT_FRAME distances=$distances"
                                 )
                             }
 
@@ -535,14 +921,14 @@ class OcrCaptureService : Service() {
                             fareBitmap.recycle()
                             bitmap.recycle()
                         }
-                        .addOnFailureListener {
+                        .addOnFailureListener(ocrCallbackExecutor) {
                             Log.e("TripValueOCR", "Fast anchor fare OCR failed", it)
                             isProcessing = false
                             fareBitmap.recycle()
                             bitmap.recycle()
                         }
                 }
-                .addOnFailureListener {
+                .addOnFailureListener(ocrCallbackExecutor) {
                     Log.e("TripValueOCR", "Fast full OCR failed", it)
                     isProcessing = false
                     bitmap.recycle()
@@ -558,6 +944,70 @@ class OcrCaptureService : Service() {
         }
     }
 
+    private fun processOverlayVisibilityFrame(source: Bitmap) {
+        val isReservation = currentOverlayIsReservation ||
+            PendingRideStore.snapshotFresh()?.isReservation == true
+        // Long-distance cards are taller and Uber moves the product anchor
+        // above the normal 42% crop boundary (for example the 609.77 / 96 km
+        // card). Cropping that layout cut "UberX Saver" in half and produced
+        // a false card-gone signal immediately after showing the overlay.
+        val tallLongDistanceCard = !lastOverlayTrip.isNaN() && lastOverlayTrip >= 80.0
+        val cropTop = if (
+            isReservation || currentOverlayIsEnglishOffer || tallLongDistanceCard
+        ) {
+            0
+        } else {
+            (source.height * 0.42f).toInt()
+        }
+        val watchBitmap = if (cropTop > 0 && cropTop < source.height) {
+            Bitmap.createBitmap(source, 0, cropTop, source.width, source.height - cropTop)
+        } else {
+            source
+        }
+
+        recognizer.process(InputImage.fromBitmap(watchBitmap, 0))
+            .addOnSuccessListener(ocrCallbackExecutor) { result ->
+                val withoutOwnBanner = stripOwnOverlayLines(normalizeText(result.text))
+                val cardVisible = looksLikeRideRequest(withoutOwnBanner) ||
+                    looksLikeReservationRequest(withoutOwnBanner) ||
+                    looksLikeEnglishOfferForVisibility(withoutOwnBanner)
+                if (!cardVisible) {
+                    overlayMissingCardFrames += 1
+                    Log.d(
+                        "TripValueOCR",
+                        "OVERLAY_FAST_CARD_MISSING_FRAME=$overlayMissingCardFrames"
+                    )
+                    val requiredMissingFrames = when {
+                        // Keep reservation banners for their normal lifetime.
+                        // Accessibility still closes them immediately on a
+                        // real Uber action, while transient OCR misses cannot
+                        // suppress the same booking for ten seconds.
+                        isReservation -> 20
+                        currentOverlayIsEnglishOffer -> 2
+                        else -> 2
+                    }
+                    if (overlayMissingCardFrames >= requiredMissingFrames) {
+                        MyAccessibilityService.onOfferCardGoneConfirmedByOcr()
+                        mainHandler.post {
+                            suppressAndDismissOverlay("fast_ocr_offer_card_disappeared")
+                        }
+                        Log.d("TripValueOCR", "OVERLAY_FAST_HIDE_CARD_GONE")
+                    }
+                } else {
+                    overlayMissingCardFrames = 0
+                    Log.d("TripValueOCR", "OVERLAY_FAST_CARD_STILL_VISIBLE")
+                }
+            }
+            .addOnFailureListener(ocrCallbackExecutor) {
+                Log.e("TripValueOCR", "Overlay visibility OCR failed", it)
+            }
+            .addOnCompleteListener(ocrCallbackExecutor) {
+                isProcessing = false
+                if (watchBitmap !== source && !watchBitmap.isRecycled) watchBitmap.recycle()
+                if (!source.isRecycled) source.recycle()
+            }
+    }
+
     private fun cropUberOfferArea(bitmap: Bitmap): Bitmap {
         // PriceDetector V2: one OCR pass on full screen.
         return bitmap
@@ -565,7 +1015,7 @@ class OcrCaptureService : Service() {
 
     private fun saveDebugBitmapIfNeeded(fullBitmap: Bitmap, ocrBitmap: Bitmap) {
         val now = System.currentTimeMillis()
-        if (now - lastDebugSavedAt < 20000) return
+        if (now - lastDebugSavedAt < 60000) return
 
         lastDebugSavedAt = now
 
@@ -578,6 +1028,14 @@ class OcrCaptureService : Service() {
             if (!dir.exists()) {
                 dir.mkdirs()
             }
+
+            // Keep diagnostics useful without letting screenshots consume
+            // gigabytes and slow OCR down on phones with limited storage.
+            dir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("ocr_") }
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(22)
+                ?.forEach { it.delete() }
 
             val fullFile = File(dir, "ocr_full_${now}.jpg")
             FileOutputStream(fullFile).use { output ->
@@ -802,6 +1260,7 @@ class OcrCaptureService : Service() {
                 .replace("٧", "7")
                 .replace("٨", "8")
                 .replace("٩", "9")
+                .replace("٬", "")
                 .replace("٫", ".")
                 .replace("،", ".")
                 .replace(",", ".")
@@ -812,6 +1271,9 @@ class OcrCaptureService : Service() {
             return lower.contains("uberx") ||
                 lower.contains("saver") ||
                 lower.contains("5aver") ||
+                lower.contains("scooter") ||
+                lower.contains("5c00ter") ||
+                lower.contains("sc00ter") ||
                 lower.contains("pickup") ||
                 lower.contains("trip") ||
                 lower.contains("road") ||
@@ -830,7 +1292,7 @@ class OcrCaptureService : Service() {
 
             Regex("""\d{2,3}\.\d{1,2}""").findAll(normalized).forEach { match ->
                 match.value.toDoubleOrNull()?.let { value ->
-                    if (value in 20.0..1000.0 && !isRating(value)) {
+                    if (value in 20.0..7000.0 && !isRating(value)) {
                         values.add(value)
                     }
                 }
@@ -839,7 +1301,7 @@ class OcrCaptureService : Service() {
             Regex("""\b\d{4,5}\b""").findAll(normalized).forEach { match ->
                 val x = match.value
                 val value = (x.dropLast(2) + "." + x.takeLast(2)).toDoubleOrNull()
-                if (value != null && value in 20.0..1000.0 && !isRating(value)) {
+                if (value != null && value in 20.0..7000.0 && !isRating(value)) {
                     values.add(value)
                 }
             }
@@ -885,7 +1347,7 @@ class OcrCaptureService : Service() {
                 val whole = m.groupValues[1]
                 val dec = m.groupValues[2].padEnd(2, '0').take(2)
                 "$whole.$dec".toDoubleOrNull()?.let { value ->
-                    if (value in 20.0..1000.0 && !isRating(value)) {
+                    if (value in 20.0..7000.0 && !isRating(value)) {
                         values.add(value)
                     }
                 }
@@ -1001,6 +1463,7 @@ class OcrCaptureService : Service() {
                 .replace("٧", "7")
                 .replace("٨", "8")
                 .replace("٩", "9")
+                .replace("٬", "")
                 .replace("٫", ".")
                 .replace("،", ".")
                 .replace(",", ".")
@@ -1022,7 +1485,7 @@ class OcrCaptureService : Service() {
                 ?.replace(",", ".")
                 ?.toDoubleOrNull()
 
-            if (value != null && value in 10.0..1000.0 && !isRating(value)) {
+            if (value != null && value in 10.0..7000.0 && !isRating(value)) {
                 candidates.add(value)
                 Log.d("TripValueOCR", "LIGHT_FARE_CURRENCY=$value")
             }
@@ -1030,7 +1493,7 @@ class OcrCaptureService : Service() {
 
         Regex("""\d{2,3}\.\d{1,2}""").findAll(digitNormalized).forEach { match ->
             match.value.toDoubleOrNull()?.let { value ->
-                if (value in 20.0..1000.0 && !isRating(value)) {
+                if (value in 20.0..7000.0 && !isRating(value)) {
                     candidates.add(value)
                     Log.d("TripValueOCR", "LIGHT_FARE_DECIMAL=$value raw=${match.value}")
                 }
@@ -1040,7 +1503,7 @@ class OcrCaptureService : Service() {
         Regex("""\b\d{4,5}\b""").findAll(digitNormalized).forEach { match ->
             val raw = match.value
             val value = (raw.dropLast(2) + "." + raw.takeLast(2)).toDoubleOrNull()
-            if (value != null && value in 20.0..1000.0 && !isRating(value)) {
+            if (value != null && value in 20.0..7000.0 && !isRating(value)) {
                 candidates.add(value)
                 Log.d("TripValueOCR", "LIGHT_FARE_JOINED=$value raw=$raw")
             }
@@ -1058,7 +1521,7 @@ class OcrCaptureService : Service() {
             Regex("""[Yy][rR]?[0Oo](?:\.|,|٫|،)(\d{1,2})""").find(rawLine)?.let { m ->
                 val dec = m.groupValues[1].padEnd(2, '0').take(2)
                 val fixed = "70.$dec".toDoubleOrNull()
-                if (fixed != null && fixed in 20.0..1000.0) {
+                if (fixed != null && fixed in 20.0..7000.0) {
                     candidates.add(fixed)
                     Log.d("TripValueOCR", "LIGHT_FARE_FIXED_YR0=$fixed raw=$line")
                 }
@@ -1069,7 +1532,7 @@ class OcrCaptureService : Service() {
                 val whole = "7${m.groupValues[1]}"
                 val dec = m.groupValues[2].padEnd(2, '0').take(2)
                 val fixed = "$whole.$dec".toDoubleOrNull()
-                if (fixed != null && fixed in 20.0..1000.0) {
+                if (fixed != null && fixed in 20.0..7000.0) {
                     candidates.add(fixed)
                     Log.d("TripValueOCR", "LIGHT_FARE_FIXED_F1=$fixed raw=$line")
                 }
@@ -1121,7 +1584,7 @@ class OcrCaptureService : Service() {
                 val whole = m.groupValues[1]
                 val dec = m.groupValues[2].padEnd(2, '0').take(2)
                 "$whole.$dec".toDoubleOrNull()?.let { value ->
-                    if (value in 20.0..1000.0 && !isRating(value)) {
+                    if (value in 20.0..7000.0 && !isRating(value)) {
                         candidates.add(value)
                         Log.d("TripValueOCR", "LIGHT_FARE_DECODED=$value decoded=$decoded")
                     }
@@ -1132,7 +1595,7 @@ class OcrCaptureService : Service() {
                 val whole = m.groupValues[1]
                 val dec = m.groupValues[2].padEnd(2, '0').take(2)
                 "$whole.$dec".toDoubleOrNull()?.let { value ->
-                    if (value in 20.0..1000.0 && !isRating(value)) {
+                    if (value in 20.0..7000.0 && !isRating(value)) {
                         candidates.add(value)
                         Log.d("TripValueOCR", "LIGHT_FARE_TAIL_DECODED=$value decoded=$decoded")
                     }
@@ -1141,7 +1604,7 @@ class OcrCaptureService : Service() {
 
             Regex("""(?:^|\D)(\d{3})(?:\D|$)""").find(decoded)?.let { m ->
                 val value = m.groupValues[1].toDoubleOrNull()
-                if (value != null && value in 20.0..1000.0 && !isRating(value)) {
+                if (value != null && value in 20.0..7000.0 && !isRating(value)) {
                     candidates.add(value)
                     Log.d("TripValueOCR", "LIGHT_FARE_INT3=$value decoded=$decoded")
                 }
@@ -1149,7 +1612,7 @@ class OcrCaptureService : Service() {
         }
 
         val safe = candidates
-            .filter { it in 20.0..1000.0 }
+            .filter { it in 20.0..7000.0 }
             .filter { !isRating(it) }
             .distinct()
 
@@ -1183,8 +1646,10 @@ class OcrCaptureService : Service() {
     private fun handleParsedRide(parsed: ParsedRide) {
         if (SystemClock.elapsedRealtime() < suppressOverlayUntilMs) {
             val sameDismissedRide =
+                !suppressedFare.isNaN() &&
                 !suppressedPickup.isNaN() &&
                     !suppressedTrip.isNaN() &&
+                    kotlin.math.abs(parsed.fare - suppressedFare) <= 0.02 &&
                     kotlin.math.abs(parsed.pickup - suppressedPickup) <= 0.20 &&
                     kotlin.math.abs(parsed.trip - suppressedTrip) <= 0.20
             if (sameDismissedRide) {
@@ -1195,6 +1660,7 @@ class OcrCaptureService : Service() {
             // A genuinely different offer must never wait for the old card's
             // suppression timeout.
             suppressOverlayUntilMs = 0L
+            suppressedFare = Double.NaN
             suppressedPickup = Double.NaN
             suppressedTrip = Double.NaN
             Log.d("TripValueOCR", "OVERLAY_SUPPRESSION_CLEARED_FOR_NEW_RIDE")
@@ -1226,7 +1692,15 @@ class OcrCaptureService : Service() {
         unconfirmedRide = null
         unconfirmedRideAtMs = 0L
 
-        if (parsed.pickup !in 0.1..50.0 || parsed.trip !in 0.1..500.0) {
+        // Never display a decimal fragment as the full fare. All supported
+        // Uber cards in this app use fares from 10 through 7000 EGP.
+        if (parsed.fare !in 10.0..7000.0) {
+            Log.d("TripValueOCR", "REJECTED_FARE_RANGE fare=${parsed.fare}")
+            return
+        }
+
+        val pickupInRange = parsed.isReservation || parsed.pickup in 0.1..50.0
+        if (!pickupInRange || parsed.trip !in 0.1..500.0) {
             Log.d(
                 "TripValueOCR",
                 "REJECTED_DISTANCE_RANGE pickup=${parsed.pickup} trip=${parsed.trip}"
@@ -1236,7 +1710,9 @@ class OcrCaptureService : Service() {
 
         val totalDistance = parsed.pickup + parsed.trip
         val evaluation = evaluationSettings()
-        val evaluatedDistance = if (evaluation.includePickup) {
+        val evaluatedDistance = if (parsed.isReservation) {
+            parsed.trip
+        } else if (evaluation.includePickup) {
             totalDistance
         } else {
             parsed.trip
@@ -1245,7 +1721,7 @@ class OcrCaptureService : Service() {
 
         // حماية أخيرة: لو السعر كبير بشكل مش منطقي مقارنة بالمسافة، غالبًا OCR غلط.
         // مثال 480 من تقييم 4.80 أو 257 من عنوان.
-        if (parsed.fare >= 250.0 && totalDistance < 10.0) {
+        if (!parsed.isReservation && parsed.fare >= 250.0 && totalDistance < 10.0) {
             Log.d("TripValueOCR", "REJECTED_SUSPICIOUS_FARE fare=${parsed.fare} total=$totalDistance rate=$rate")
             return
         }
@@ -1253,23 +1729,38 @@ class OcrCaptureService : Service() {
         // الحساب الصحيح:
         // fare / (pickupDistance + tripDistance)
         val timeRejected =
-            evaluation.enableTimeFilter &&
+            !parsed.isReservation &&
+                evaluation.enableTimeFilter &&
                 parsed.tripMinutes != null &&
                 parsed.tripMinutes > evaluation.maxTripMinutes
         val isGood = rate >= evaluation.minimumRate && !timeRejected
 
-        val key = "${parsed.fare}-${parsed.pickup}-${parsed.trip}"
+        val key = "${parsed.isReservation}-${parsed.fare}-${parsed.pickup}-${parsed.trip}"
         val now = System.currentTimeMillis()
+
+        // Unlike normal offers, a reservation details page may remain open for
+        // minutes. Auto-hiding the banner must not allow the same reservation
+        // to be parsed and shown again every ten seconds. A different fare or
+        // distance is still a different booking and is shown immediately.
+        if (parsed.isReservation && key == displayedReservationKey) {
+            Log.d("TripValueOCR", "RESERVATION_DUPLICATE_PRESENTATION_SKIPPED key=$key")
+            return
+        }
 
         if (key != lastKey || now - lastSentAt > 10000) {
             lastKey = key
             lastSentAt = now
+            if (parsed.isReservation) {
+                displayedReservationKey = key
+                displayedReservationTrip = parsed.trip
+                reservationMissingFrames = 0
+            }
 
             Log.d(
                 "TripValueOCR",
                 "SHOW_OVERLAY isGood=$isGood fare=${parsed.fare} pickup=${parsed.pickup} " +
                     "trip=${parsed.trip} rate=$rate minRate=${evaluation.minimumRate} " +
-                    "includePickup=${evaluation.includePickup}"
+                    "includePickup=${evaluation.includePickup} cash=${parsed.isCashPayment}"
             )
 
             PendingRideStore.update(
@@ -1279,11 +1770,15 @@ class OcrCaptureService : Service() {
                     trip = parsed.trip,
                     rate = rate,
                     isGood = isGood,
+                    isReservation = parsed.isReservation,
                     tripMinutes = parsed.tripMinutes
                 )
             )
+            lastOverlayFare = parsed.fare
             lastOverlayPickup = parsed.pickup
             lastOverlayTrip = parsed.trip
+            currentOverlayIsEnglishOffer = parsed.isEnglishOffer
+            currentOverlayIsReservation = parsed.isReservation
             Log.d("TripValueOCR", "PENDING_RIDE_UPDATED key=$key isGood=$isGood")
 
             showDecisionNotification(
@@ -1303,6 +1798,8 @@ class OcrCaptureService : Service() {
                 timeRejected = timeRejected,
                 tripMinutes = parsed.tripMinutes,
                 maxTripMinutes = evaluation.maxTripMinutes
+                , isReservation = parsed.isReservation,
+                isCashPayment = parsed.isCashPayment
             )
         }
     }
@@ -1341,7 +1838,7 @@ class OcrCaptureService : Service() {
                 ?.replace(",", ".")
                 ?.toDoubleOrNull()
 
-            if (value != null && value in 10.0..1000.0 && !rating(value)) {
+            if (value != null && value in 10.0..7000.0 && !rating(value)) {
                 candidates.add(value)
                 Log.d("TripValueOCR", "FARE_BIG_CROP_EXPLICIT=$value")
             }
@@ -1370,6 +1867,7 @@ class OcrCaptureService : Service() {
                 .replace("۷", "7")
                 .replace("۸", "8")
                 .replace("۹", "9")
+                .replace("٬", "")
                 .replace("٫", ".")
                 .replace("،", ".")
                 .replace(",", ".")
@@ -1379,7 +1877,7 @@ class OcrCaptureService : Service() {
 
         Regex("""\d{2,3}\.\d{1,2}""").findAll(digitNormalized).forEach { m ->
             m.value.toDoubleOrNull()?.let { value ->
-                if (value in 20.0..1000.0 && !rating(value)) {
+                if (value in 20.0..7000.0 && !rating(value)) {
                     candidates.add(value)
                     Log.d("TripValueOCR", "FARE_BIG_CROP_DECIMAL=$value raw=${m.value}")
                 }
@@ -1414,7 +1912,7 @@ class OcrCaptureService : Service() {
             val whole = m.groupValues[1]
             val dec = m.groupValues[2].padEnd(2, '0').take(2)
             "$whole.$dec".toDoubleOrNull()?.let { value ->
-                if (value in 20.0..1000.0 && !rating(value)) {
+                if (value in 20.0..7000.0 && !rating(value)) {
                     candidates.add(value)
                     Log.d("TripValueOCR", "FARE_BIG_CROP_DECODED=$value decoded=$decoded")
                 }
@@ -1427,7 +1925,7 @@ class OcrCaptureService : Service() {
             val raw = m.groupValues[1]
             val asFare = raw.dropLast(2) + "." + raw.takeLast(2)
             asFare.toDoubleOrNull()?.let { value ->
-                if (value in 20.0..1000.0 && !rating(value)) {
+                if (value in 20.0..7000.0 && !rating(value)) {
                     candidates.add(value)
                     Log.d("TripValueOCR", "FARE_BIG_CROP_JOINED=$value raw=$raw")
                 }
@@ -1435,7 +1933,7 @@ class OcrCaptureService : Service() {
         }
 
         val safe = candidates
-            .filter { it in 20.0..1000.0 }
+            .filter { it in 20.0..7000.0 }
             .filter { !rating(it) }
             .distinct()
 
@@ -1486,7 +1984,9 @@ class OcrCaptureService : Service() {
                     lower.contains("saver") ||
                     lower.contains("5aver") ||
                     lower.contains("comfort") ||
-                    lower.contains("uberxl")
+                    lower.contains("uberxl") ||
+                    lower.contains("scooter") || lower.contains("5c00ter") ||
+                    lower.contains("sc00ter") || lower.contains("intercity")
             }
             .maxByOrNull { it.box.top }
 
@@ -1532,7 +2032,7 @@ class OcrCaptureService : Service() {
 
             for (pattern in patterns) {
                 val value = pattern.find(line)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
-                if (value != null && value in 10.0..1000.0 && !rating(value)) {
+                if (value != null && value in 10.0..7000.0 && !rating(value)) {
                     return value
                 }
             }
@@ -1574,7 +2074,7 @@ class OcrCaptureService : Service() {
             }
 
             return values
-                .filter { it in 20.0..1000.0 }
+                .filter { it in 20.0..7000.0 }
                 .filter { !rating(it) }
                 .distinct()
         }
@@ -1610,7 +2110,7 @@ class OcrCaptureService : Service() {
                 .toList()
 
             for (value in normalDecimals) {
-                if (value in 20.0..1000.0) {
+                if (value in 20.0..7000.0) {
                     candidates.add(FareCandidate(value, line, "decimal_near_product", 5000 - distanceFromProduct))
                 }
 
@@ -1666,6 +2166,7 @@ class OcrCaptureService : Service() {
 
         fun normalizeDigitsForPrice(s: String): String {
             return normalizeText(s)
+                .replace("٬", "")
                 .replace("٫", ".")
                 .replace("،", ".")
                 .replace(",", ".")
@@ -1676,6 +2177,8 @@ class OcrCaptureService : Service() {
             return lower.contains("uberx") ||
                 lower.contains("saver") ||
                 lower.contains("5aver") ||
+                lower.contains("scooter") || lower.contains("5c00ter") ||
+                lower.contains("sc00ter") ||
                 lower.contains("pickup") ||
                 lower.contains("trip") ||
                 lower.contains("road") ||
@@ -1713,24 +2216,24 @@ class OcrCaptureService : Service() {
 
             Regex("""(\d+(?:\.\d+)?)\s*(?:ج\.م|ج\. م|جم|جنيه|EGP)""", RegexOption.IGNORE_CASE)
                 .find(n)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let {
-                    if (it in 10.0..1000.0 && !isRating(it)) values.add(it to "currency")
+                    if (it in 10.0..7000.0 && !isRating(it)) values.add(it to "currency")
                 }
 
             Regex("""(?:ج\.م|ج\. م|جم|جنيه|EGP)\s*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
                 .find(n)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let {
-                    if (it in 10.0..1000.0 && !isRating(it)) values.add(it to "currency")
+                    if (it in 10.0..7000.0 && !isRating(it)) values.add(it to "currency")
                 }
 
             Regex("""\d{2,3}\.\d{1,2}""").findAll(n).forEach { m ->
                 m.value.toDoubleOrNull()?.let {
-                    if (it in 20.0..1000.0 && !isRating(it)) values.add(it to "decimal")
+                    if (it in 20.0..7000.0 && !isRating(it)) values.add(it to "decimal")
                 }
             }
 
             Regex("""\b\d{4,5}\b""").findAll(n).forEach { m ->
                 val x = m.value
                 val value = (x.dropLast(2) + "." + x.takeLast(2)).toDoubleOrNull()
-                if (value != null && value in 20.0..1000.0 && !isRating(value)) {
+                if (value != null && value in 20.0..7000.0 && !isRating(value)) {
                     if (!raw.lowercase().contains("parcel")) {
                         values.add(value to "joined")
                     } else {
@@ -1790,7 +2293,7 @@ class OcrCaptureService : Service() {
                 val whole = m.groupValues[1]
                 val dec = m.groupValues[2].padEnd(2, '0').take(2)
                 "$whole.$dec".toDoubleOrNull()?.let {
-                    if (it in 20.0..1000.0 && !isRating(it)) values.add(it to "decoded")
+                    if (it in 20.0..7000.0 && !isRating(it)) values.add(it to "decoded")
                 }
             }
 
@@ -1943,6 +2446,7 @@ class OcrCaptureService : Service() {
 
     private fun normalizeNumberText(input: String): String {
         return normalizeText(input)
+            .replace("٬", "")
             .replace("٫", ".")
             .replace("،", ".")
             .replace(",", ".")
@@ -1983,7 +2487,7 @@ class OcrCaptureService : Service() {
 
         for (pattern in currencyPatterns) {
             pattern.find(original)?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()?.let { value ->
-                if (value in 10.0..1000.0 && value !in 3.5..5.0) {
+                if (value in 10.0..7000.0 && value !in 3.5..5.0) {
                     candidates.add(value)
                 }
             }
@@ -1992,7 +2496,7 @@ class OcrCaptureService : Service() {
         // Normal decimal, like 72.85 / 144.74 / 235.45.
         Regex("""\d{2,3}\.\d{1,2}""").findAll(normalized).forEach { m ->
             m.value.toDoubleOrNull()?.let { value ->
-                if (value in 20.0..1000.0 && value !in 3.5..5.0) {
+                if (value in 20.0..7000.0 && value !in 3.5..5.0) {
                     candidates.add(value)
                 }
             }
@@ -2002,7 +2506,7 @@ class OcrCaptureService : Service() {
         Regex("""\b\d{4,5}\b""").findAll(normalized).forEach { m ->
             val raw = m.value
             val value = (raw.dropLast(2) + "." + raw.takeLast(2)).toDoubleOrNull()
-            if (value != null && value in 20.0..1000.0 && value !in 3.5..5.0) {
+            if (value != null && value in 20.0..7000.0 && value !in 3.5..5.0) {
                 candidates.add(value)
             }
         }
@@ -2099,7 +2603,9 @@ class OcrCaptureService : Service() {
                     lower.contains("saver") ||
                     lower.contains("5aver") ||
                     lower.contains("comfort") ||
-                    lower.contains("uberxl")
+                    lower.contains("uberxl") ||
+                    lower.contains("scooter") || lower.contains("5c00ter") ||
+                    lower.contains("sc00ter") || lower.contains("intercity")
 
             if (!hasProduct) continue
 
@@ -2228,24 +2734,24 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
 
         Regex("""(\d+(?:\.\d+)?)\s*(?:ج\.م|ج\. م|جم|جنيه|EGP)""", RegexOption.IGNORE_CASE)
             .find(original)?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()?.let {
-                if (it in 10.0..1000.0 && it !in 3.5..5.0) candidates.add(it)
+                if (it in 10.0..7000.0 && it !in 3.5..5.0) candidates.add(it)
             }
 
         Regex("""(?:ج\.م|ج\. م|جم|جنيه|EGP)\s*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
             .find(original)?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()?.let {
-                if (it in 10.0..1000.0 && it !in 3.5..5.0) candidates.add(it)
+                if (it in 10.0..7000.0 && it !in 3.5..5.0) candidates.add(it)
             }
 
         Regex("""\d{2,3}\.\d{1,2}""").findAll(normalized).forEach { m ->
             m.value.toDoubleOrNull()?.let {
-                if (it in 20.0..1000.0 && it !in 3.5..5.0) candidates.add(it)
+                if (it in 20.0..7000.0 && it !in 3.5..5.0) candidates.add(it)
             }
         }
 
         Regex("""\b\d{4,5}\b""").findAll(normalized).forEach { m ->
             val raw = m.value
             val value = (raw.dropLast(2) + "." + raw.takeLast(2)).toDoubleOrNull()
-            if (value != null && value in 20.0..1000.0 && value !in 3.5..5.0) candidates.add(value)
+            if (value != null && value in 20.0..7000.0 && value !in 3.5..5.0) candidates.add(value)
         }
 
         Regex("""[fF][tT](?:11|l1|1l)(?:\.|,|٫|،)([VvEe74]{1,2})""").find(original)?.let { m ->
@@ -2320,7 +2826,9 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             .mapNotNull { block -> block.boundingBox?.let { block to it } }
             .filter { (block, _) ->
                 val lower = normalizeText(block.text).lowercase()
-                lower.contains("uberx") || lower.contains("saver") || lower.contains("5aver")
+                lower.contains("uberx") || lower.contains("saver") || lower.contains("5aver") ||
+                    lower.contains("scooter") || lower.contains("5c00ter") ||
+                    lower.contains("sc00ter") || lower.contains("intercity")
             }
             .maxByOrNull { (_, box) -> box.width() * box.height() }
             ?: return null
@@ -2364,6 +2872,8 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             .filterNot { (block, _) ->
                 val lower = normalizeText(block.text).lowercase()
                 lower.contains("uberx") || lower.contains("saver") || lower.contains("5aver") ||
+                    lower.contains("scooter") || lower.contains("5c00ter") ||
+                    lower.contains("sc00ter") || lower.contains("intercity") ||
                     lower.contains("pickup") || lower.contains("trip") ||
                     lower.contains("(") || lower.contains(")") || lower.contains("%")
             }
@@ -2395,21 +2905,29 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
 
         // ML Kit sometimes omits the large Arabic-Indic fare line completely.
         // Derive a stable pixel rectangle from the UberX product anchor instead.
-        val productBox = result.textBlocks
+        val productAnchor = result.textBlocks
             .mapNotNull { block -> block.boundingBox?.let { block to it } }
             .filter { (block, _) ->
                 val lower = normalizeText(block.text).lowercase()
-                lower.contains("uberx") || lower.contains("saver") || lower.contains("5aver")
+                lower.contains("uberx") || lower.contains("saver") || lower.contains("5aver") ||
+                    lower.contains("scooter") || lower.contains("5c00ter") ||
+                    lower.contains("sc00ter") || lower.contains("intercity")
             }
             .maxByOrNull { (_, box) -> box.width() * box.height() }
-            ?.second
             ?: return null
 
+        val productText = normalizeText(productAnchor.first.text).lowercase()
+        val productBox = productAnchor.second
         val productWidth = productBox.width()
+        val longFareLayout =
+            productText.contains("scooter") || productText.contains("5c00ter") ||
+                productText.contains("sc00ter") || productText.contains("intercity")
+        val leftFactor = if (longFareLayout) 2.0 else 1.15
+        val rightFactor = if (longFareLayout) 0.65 else 0.45
         val fallback = Rect(
-            productBox.left - (productWidth * 1.15).toInt(),
+            productBox.left - (productWidth * leftFactor).toInt(),
             productBox.bottom + 2,
-            productBox.right + (productWidth * 0.45).toInt(),
+            productBox.right + (productWidth * rightFactor).toInt(),
             productBox.bottom + 132
         )
         Log.d("TripValueOCR", "FARE_IMAGE_RECT=$fallback source=product_anchor")
@@ -2501,8 +3019,318 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         val pickup: Double,
         val trip: Double,
         val tripMinutes: Int? = null,
-        val requiresSecondFrame: Boolean = true
+        val requiresSecondFrame: Boolean = true,
+        val isReservation: Boolean = false,
+        val isCashPayment: Boolean = false,
+        val isEnglishOffer: Boolean = false
     )
+
+    private fun detectsCashPayment(raw: String): Boolean {
+        val text = normalizeText(raw).lowercase(Locale.ROOT)
+        return text.contains("cash payment") ||
+            text.contains("ca5h payment") ||
+            text.contains("cash pay") ||
+            text.contains("ca5h") ||
+            text.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f") ||
+            text.contains("\u062f\u0641\u0639 \u0646\u0642\u062f") ||
+            text.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0646\u0642\u062f\u064a") ||
+            text.contains("\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
+            text.contains("\u0646\u0642\u062f\u064b\u0627") ||
+            text.contains("\u0646\u0642\u062f\u0627")
+    }
+
+    private fun detectsArabicCashLabel(bitmap: Bitmap, result: Text): Boolean {
+        val left = (bitmap.width * 0.68f).toInt().coerceIn(0, bitmap.width - 1)
+        val right = (bitmap.width * 0.95f).toInt().coerceIn(left + 1, bitmap.width)
+        val product = findUberAnchor(result)
+        val fallbackTop = (bitmap.height * 0.65f).toInt()
+        val top = (product?.let {
+            it.bottom + (bitmap.height * 0.072f).toInt()
+        } ?: fallbackTop).coerceIn(0, bitmap.height - 1)
+        val bottom = (top + (bitmap.height * 0.058f).toInt())
+            .coerceIn(top + 1, bitmap.height)
+        Log.d(
+            "TripValueOCR",
+            "PAYMENT_TEXT_RECT=[$left,$top,$right,$bottom] product=$product"
+        )
+        val crop = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top)
+        return try {
+            TesseractPriceReader.containsArabicCashLabel(this, crop)
+        } finally {
+            crop.recycle()
+        }
+    }
+
+    private fun detectArabicCashLabelAsync(
+        bitmap: Bitmap,
+        result: Text,
+        generation: Long,
+        reservationLayout: Boolean
+    ) {
+        if (!paymentReaderBusy.compareAndSet(false, true)) {
+            Log.d("TripValueOCR", "PAYMENT_ASYNC_SKIPPED_READER_BUSY generation=$generation")
+            return
+        }
+        paymentDetectionPending = true
+        val leftRatio = if (reservationLayout) 0.54f else 0.68f
+        val left = (bitmap.width * leftRatio).toInt().coerceIn(0, bitmap.width - 1)
+        val right = (bitmap.width * 0.95f).toInt().coerceIn(left + 1, bitmap.width)
+        val product = findUberAnchor(result)
+        val fallbackTop = (bitmap.height * 0.65f).toInt()
+        val top = (product?.let {
+            it.bottom + (bitmap.height * if (reservationLayout) 0.12f else 0.072f).toInt()
+        } ?: fallbackTop).coerceIn(0, bitmap.height - 1)
+        val bottom = (top + (bitmap.height * if (reservationLayout) 0.07f else 0.058f).toInt())
+            .coerceIn(top + 1, bitmap.height)
+        val crop = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top)
+        val startedAt = SystemClock.elapsedRealtime()
+        Thread({
+            val cash = try {
+                TesseractPriceReader.containsArabicCashLabel(this, crop)
+            } finally {
+                crop.recycle()
+                paymentReaderBusy.set(false)
+                scheduleTesseractIdleRelease()
+            }
+            Log.d(
+                "TripValueOCR",
+                "PAYMENT_ASYNC_RESULT cash=$cash generation=$generation " +
+                    "durationMs=${SystemClock.elapsedRealtime() - startedAt}"
+            )
+            if (generation != paymentDetectionGeneration) {
+                Log.d(
+                    "TripValueOCR",
+                    "PAYMENT_ASYNC_STALE ignored=$generation current=$paymentDetectionGeneration"
+                )
+                return@Thread
+            }
+            paymentDetectionPending = false
+            lastPaymentCardCash = cash
+            if (cash) {
+                currentFrameCashPayment = true
+                unconfirmedRide = unconfirmedRide?.copy(isCashPayment = true)
+            }
+            mainHandler.post { updateOverlayPaymentBadge(cash) }
+        }, "TripValuePaymentReader").start()
+    }
+
+    private fun scheduleTesseractIdleRelease() {
+        if (!::handler.isInitialized) return
+        handler.removeCallbacks(tesseractIdleReleaseRunnable)
+        handler.postDelayed(tesseractIdleReleaseRunnable, 90_000L)
+    }
+
+    private fun updateOverlayPaymentBadge(isCash: Boolean?) {
+        val paymentView = overlayPaymentView ?: return
+        val arabic = prefersArabic()
+        val density = resources.displayMetrics.density
+        paymentView.text = when (isCash) {
+            true -> if (arabic) "\uD83D\uDCB5  \u0643\u0627\u0634" else "\uD83D\uDCB5  CASH"
+            false -> if (arabic) "\uD83D\uDCB3  \u0641\u064a\u0632\u0627" else "\uD83D\uDCB3  VISA"
+            null -> if (arabic) "\u23F3  \u062a\u062d\u062f\u064a\u062f \u0627\u0644\u062f\u0641\u0639" else "\u23F3  PAYMENT"
+        }
+        paymentView.contentDescription = when (isCash) {
+            true -> if (arabic) "\u062f\u0641\u0639 \u0646\u0642\u062f\u064a" else "Cash payment"
+            false -> if (arabic) "\u062f\u0641\u0639 \u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a" else "Electronic payment"
+            null -> if (arabic) "\u062c\u0627\u0631\u064a \u062a\u062d\u062f\u064a\u062f \u0637\u0631\u064a\u0642\u0629 \u0627\u0644\u062f\u0641\u0639" else "Detecting payment method"
+        }
+        paymentView.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 18f * density
+            setColor(Color.parseColor("#AA101216"))
+            setStroke(
+                (1.5f * density).toInt().coerceAtLeast(1),
+                when (isCash) {
+                    true -> Color.parseColor("#CC78F59B")
+                    false -> Color.parseColor("#CC8DB8FF")
+                    null -> Color.parseColor("#CCFFFFFF")
+                }
+            )
+        }
+    }
+
+    private fun extractTripMinutes(raw: String): Int? {
+        val text = normalizeText(raw)
+        ENGLISH_OFFER_TRIP_REGEX.find(text)?.groupValues?.getOrNull(1)
+            ?.toIntOrNull()?.takeIf { it in 1..360 }?.let { return it }
+
+        // Long Arabic offers use e.g. "1 س، 22 د". Preserve the hour
+        // component instead of treating the trip as only 22 minutes.
+        Regex("""(\d{1,2})\s*(?:س|ساعة)[^\d]{0,8}(\d{1,2})\s*(?:د|دقيقة)""")
+            .findAll(text)
+            .lastOrNull()
+            ?.let { match ->
+                val hours = match.groupValues[1].toIntOrNull() ?: 0
+                val minutes = match.groupValues[2].toIntOrNull() ?: 0
+                (hours * 60 + minutes).takeIf { it in 1..360 }?.let { return it }
+            }
+
+        // Arabic Uber lines put the duration immediately after the closing
+        // distance parenthesis. ML Kit corrupts the word "minutes", while the
+        // number and line order remain stable. The trip row is the last match.
+        return text.lineSequence()
+            .mapNotNull { line ->
+                Regex("""\)\s*(\d{1,3})\b""").find(line)
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            }
+            .filter { it in 1..360 }
+            .lastOrNull()
+    }
+
+    private fun parseEnglishOfferCard(raw: String): ParsedRide? {
+        val text = stripOwnOverlayLines(normalizeText(raw))
+        val lower = text.lowercase(Locale.ROOT)
+        val hasEnglishProduct = lower.contains("uber") ||
+            lower.contains("saver") || lower.contains("5aver") ||
+            lower.contains("comfort")
+        val hasPaymentLabel = detectsCashPayment(text) ||
+            lower.contains("card payment") || lower.contains("payment")
+        if (!hasEnglishProduct || !hasPaymentLabel) {
+            return null
+        }
+
+        val fareText = ENGLISH_OFFER_FARE_REGEX.find(text)
+            ?.groupValues?.getOrNull(1)?.replace(',', '.')
+        val fare = fareText?.toDoubleOrNull() ?: return null
+        val pickup = ENGLISH_OFFER_AWAY_REGEX.find(text)
+            ?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return null
+        val tripMatch = ENGLISH_OFFER_TRIP_REGEX.find(text) ?: return null
+        val tripMinutes = tripMatch.groupValues.getOrNull(1)?.toIntOrNull()
+        val trip = tripMatch.groupValues.getOrNull(2)?.toDoubleOrNull() ?: return null
+
+        if (fare !in 20.0..7000.0 || pickup !in 0.0..100.0 || trip !in 0.1..500.0) {
+            return null
+        }
+        return ParsedRide(
+            fare = fare,
+            pickup = pickup,
+            trip = trip,
+            tripMinutes = tripMinutes,
+            // All values are tied to explicit English labels, so a second
+            // frame adds delay without adding safety.
+            requiresSecondFrame = false,
+            isCashPayment = detectsCashPayment(text),
+            isEnglishOffer = true
+        )
+    }
+
+    private fun looksLikeEnglishOfferForVisibility(raw: String): Boolean {
+        val text = normalizeText(raw).lowercase(Locale.ROOT)
+        val product = text.contains("uberx") || text.contains("saver") ||
+            text.contains("5aver") || text.contains("comfort")
+        val payment = text.contains("cash") || text.contains("ca5h") ||
+            text.contains("payment") || text.contains("bayment")
+        val route = text.contains("away") || text.contains("trip") ||
+            Regex("""\d+(?:\.\d+)?\s*km""").containsMatchIn(text)
+        return product && (payment || route)
+    }
+
+    private fun looksLikeReservationRequest(raw: String): Boolean {
+        val text = normalizeReservationDigits(stripOwnOverlayLines(raw)).lowercase()
+        val hasReservationAnchor =
+            text.contains("\u0637\u0644\u0628 \u0627\u0644\u062d\u062c\u0632") ||
+                text.contains("uber reserve") ||
+                text.contains("uber re5erve") ||
+                text.contains("reservation request")
+        if (!hasReservationAnchor) return false
+        val hasProduct = text.contains("uberx") || text.contains("saver") ||
+            text.contains("5aver") || text.contains("comfort") || text.contains("intercity")
+        val hasDistance = extractReservationTrip(text) != null
+        return hasProduct && hasDistance
+    }
+
+    private fun extractReservationTrip(raw: String): Double? {
+        val text = normalizeReservationDigits(stripOwnOverlayLines(raw)).lowercase()
+        val explicit = RESERVATION_DISTANCE_REGEX.findAll(text)
+            .mapNotNull { it.groupValues.getOrNull(1)?.toDoubleOrNull() }
+            .filter { it in 0.1..500.0 }
+            .lastOrNull()
+        if (explicit != null) return explicit
+
+        // Arabic "km" is frequently transliterated by ML Kit as al5/als,
+        // while the numeric value inside the same parentheses stays exact.
+        val parenthesized = Regex("""\([^)]{0,45}\)""").findAll(text)
+            .mapNotNull { parentheses ->
+                val values = Regex("""\d{1,3}(?:\.\d{1,2})?""")
+                    .findAll(parentheses.value)
+                    .mapNotNull { match ->
+                        match.value.toDoubleOrNull()?.let { match.value to it }
+                    }
+                    .filter { (_, value) -> value in 0.1..500.0 }
+                    .toList()
+                values.firstOrNull { (rawValue, _) -> rawValue.contains('.') }?.second
+                    ?: values.lastOrNull()?.second
+            }
+            .filter { it in 0.1..500.0 }
+            .toList()
+        return parenthesized.lastOrNull()
+    }
+
+    private fun findReservationFareImageRect(
+        result: Text,
+        sourceWidth: Int,
+        sourceHeight: Int
+    ): Rect? {
+        val product = result.textBlocks
+            .mapNotNull { block -> block.boundingBox?.let { block to it } }
+            .filter { (block, _) ->
+                val lower = normalizeText(block.text).lowercase()
+                lower.contains("uberx") || lower.contains("saver") ||
+                    lower.contains("5aver") || lower.contains("comfort") ||
+                    lower.contains("intercity")
+            }
+            .maxByOrNull { (_, box) -> box.width() * box.height() }
+            ?: return null
+        val box = product.second
+        val width = box.width().coerceAtLeast(80)
+        val rect = Rect(
+            (box.left - width * 1.35).toInt().coerceAtLeast(0),
+            (box.bottom + 1).coerceAtLeast(0),
+            (box.right + width * 0.55).toInt().coerceAtMost(sourceWidth),
+            (box.bottom + 82).coerceAtMost(sourceHeight)
+        )
+        Log.d(
+            "TripValueOCR",
+            "RESERVATION_FARE_RECT=$rect product=${normalizeText(product.first.text)} box=$box"
+        )
+        return rect.takeIf { it.width() >= 100 && it.height() >= 40 }
+    }
+
+    private fun parseReservation(raw: String): ParsedRide? {
+        if (!looksLikeReservationRequest(raw)) return null
+        val text = normalizeReservationDigits(stripOwnOverlayLines(raw))
+        val trip = extractReservationTrip(text) ?: return null
+        val fares = RESERVATION_FARE_REGEX.findAll(text)
+            .mapNotNull { match ->
+                match.groupValues.drop(1).firstOrNull { it.isNotBlank() }?.toDoubleOrNull()
+            }
+            .filter { it in 10.0..7000.0 && it !in 3.5..5.0 }
+            .toList()
+        val fare = fares.maxOrNull() ?: return null
+        val rate = fare / trip
+        if (rate !in 1.0..150.0) return null
+        return ParsedRide(
+            fare = fare,
+            pickup = 0.0,
+            trip = trip,
+            requiresSecondFrame = false,
+            isReservation = true
+        )
+    }
+
+    private fun normalizeReservationDigits(value: String): String = buildString(value.length) {
+        value.forEach { character ->
+            append(
+                when (character) {
+                    in '\u0660'..'\u0669' -> ('0'.code + character.code - '\u0660'.code).toChar()
+                    in '\u06F0'..'\u06F9' -> ('0'.code + character.code - '\u06F0'.code).toChar()
+                    '\u066B', ',', '\u060C' -> '.'
+                    '\u066C' -> return@forEach
+                    else -> character
+                }
+            )
+        }
+    }
 
     private fun parseRide(raw: String): ParsedRide? {
         val text = normalizeText(raw)
@@ -2599,9 +3427,11 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         // If the actual Uber request markers are present, do not block it.
         if (
             lower.contains("uberx") ||
-            lower.contains("saver") ||
-            lower.contains("comfort") ||
-            lower.contains("uberxl")
+                lower.contains("saver") ||
+                lower.contains("comfort") ||
+                lower.contains("uberxl") ||
+                lower.contains("scooter") || lower.contains("5c00ter") ||
+                lower.contains("sc00ter") || lower.contains("intercity")
         ) {
             return false
         }
@@ -2652,18 +3482,28 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 lower.contains("saver") ||
                 lower.contains("5aver") ||
                 lower.contains("comfort") ||
-                lower.contains("uberxl")
+                lower.contains("uberxl") ||
+                lower.contains("scooter") || lower.contains("5c00ter") ||
+                lower.contains("sc00ter") || lower.contains("intercity")
 
-        if (!hasProduct) return false
-
+        val parenthesizedDistances =
+            Regex("""\([^)]*\d+(?:\.\d+)?[^)]*\)""").findAll(lower).count()
         val hasDistanceShape =
-            Regex("""\([^)]*\d+(?:\.\d+)?[^)]*\)""").findAll(lower).count() >= 2 ||
+            parenthesizedDistances >= 2 ||
                 lower.contains("km") ||
                 lower.contains("كلم") ||
                 lower.contains("lual") ||
                 lower.contains("lua")
 
         if (!hasDistanceShape) return false
+
+        // ML Kit can lose only the product title on an otherwise complete
+        // Arabic offer. Two distance rows and the card's standalone X provide
+        // a safe fallback while Uber is the foreground application.
+        val hasStandaloneClose = lower.lineSequence().any { it.trim() == "x" }
+        if (!hasProduct && !(parenthesizedDistances >= 2 && hasStandaloneClose)) {
+            return false
+        }
 
         val numbers = Regex("""\d+(?:\.\d+)?""")
             .findAll(lower)
@@ -2695,6 +3535,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             .replace("۷", "7")
             .replace("۸", "8")
             .replace("۹", "9")
+            .replace("٬", "")
             .replace("٫", ".")
             .replace("،", ".")
             .replace(",", ".")
@@ -2746,7 +3587,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     ?.replace(",", ".")
                     ?.toDoubleOrNull()
 
-                if (value != null && value in 10.0..1000.0 && value !in 3.5..5.0) {
+                if (value != null && value in 10.0..7000.0 && value !in 3.5..5.0) {
                     Log.d("TripValueOCR", "FARE_EXPLICIT_CURRENCY=$value line=$line")
                     return value
                 }
@@ -2822,8 +3663,20 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         val parenthesizedDistances = result.distinct()
 
         if (parenthesizedDistances.size >= 2) {
-            val pickup = parenthesizedDistances[0]
-            val trip = parenthesizedDistances[1]
+            // Status/time/rating noise can occasionally look like an extra
+            // parenthesized decimal above the card. Uber's pickup and trip
+            // distances are the final two parenthesized values on the two
+            // route rows, so keep the tail rather than the first two values.
+            var pickup = parenthesizedDistances[parenthesizedDistances.size - 2]
+            var trip = parenthesizedDistances[parenthesizedDistances.size - 1]
+            // ML Kit/Gallery can return the two card lines in reverse visual
+            // order. Pickup is constrained to 50 km, while intercity trips can
+            // legitimately be hundreds of kilometres.
+            if (pickup > 50.0 && trip <= 50.0) {
+                val swap = pickup
+                pickup = trip
+                trip = swap
+            }
             Log.d("TripValueOCR", "DISTANCE_SOURCE=PAREN_CLEAN_V4 pickup=$pickup trip=$trip all=$parenthesizedDistances")
             return listOf(pickup, trip)
         }
@@ -2864,19 +3717,19 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         rate: Double,
         timeRejected: Boolean = false,
         tripMinutes: Int? = null,
-        maxTripMinutes: Int = 30
+        maxTripMinutes: Int = 30,
+        isReservation: Boolean = false,
+        isCashPayment: Boolean = false
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             Log.d("TripValueOCR", "Overlay permission not granted")
             return
         }
 
-        val now = SystemClock.elapsedRealtime()
-        if (now - overlayDismissedAtMs < 1_200L) {
-            Log.d("TripValueOCR", "OVERLAY_SHOW_BLOCKED_AFTER_DISMISS elapsed=${now - overlayDismissedAtMs}")
-            return
-        }
-
+        // Each presentation owns a generation. This permits a genuinely new
+        // card to appear even a few milliseconds after the previous card was
+        // closed, while stale callbacks from the old card remain harmless.
+        overlayGeneration += 1L
         val requestedGeneration = overlayGeneration
         mainHandler.post {
             if (serviceDestroyed || requestedGeneration != overlayGeneration) {
@@ -2958,7 +3811,11 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 }
 
                 val distanceView = TextView(this).apply {
-                    text = if (arabic) {
+                    text = if (isReservation && arabic) {
+                        "\u062d\u062c\u0632  ${String.format(Locale.US, "%.1f", trip)} \u0643\u0645"
+                    } else if (isReservation) {
+                        "Reservation  ${String.format(Locale.US, "%.1f", trip)} km"
+                    } else if (arabic) {
                         "الاستلام ${String.format(Locale.US, "%.1f", pickup)} كم  •  الرحلة ${String.format(Locale.US, "%.1f", trip)} كم"
                     } else {
                         "Pickup ${String.format(Locale.US, "%.1f", pickup)} km  •  Trip ${String.format(Locale.US, "%.1f", trip)} km"
@@ -3007,7 +3864,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 }
 
                 val statusView = TextView(this).apply {
-                    text = if (timeRejected && tripMinutes != null) {
+                    val rideStatus = if (timeRejected && tripMinutes != null) {
                         if (arabic) {
                             "رحلة طويلة\n$tripMinutes د > $maxTripMinutes د  😟"
                         } else {
@@ -3021,6 +3878,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                         isGood -> "Good ride\nAccept  🙂"
                         else -> "Poor ride\nAvoid  😟"
                     }
+                    text = rideStatus
                     textSize = 14f
                     gravity = Gravity.CENTER
                     setTextColor(Color.WHITE)
@@ -3034,6 +3892,34 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                             if (isGood) Color.parseColor("#8843FF83") else Color.parseColor("#88FF5267")
                         )
                     }
+                }
+
+                val paymentView = TextView(this).apply {
+                    text = if (isCashPayment) {
+                        if (arabic) "\uD83D\uDCB5  \u0643\u0627\u0634" else "\uD83D\uDCB5  CASH"
+                    } else {
+                        if (arabic) "\uD83D\uDCB3  \u0641\u064a\u0632\u0627" else "\uD83D\uDCB3  VISA"
+                    }
+                    contentDescription = if (isCashPayment) {
+                        if (arabic) "\u062f\u0641\u0639 \u0646\u0642\u062f\u064a" else "Cash payment"
+                    } else {
+                        if (arabic) "\u062f\u0641\u0639 \u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a" else "Electronic payment"
+                    }
+                    textSize = 17f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setPadding(0, (2 * density).toInt(), 0, (2 * density).toInt())
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = 18f * density
+                        setColor(Color.parseColor("#AA101216"))
+                        setStroke(
+                            (1.5f * density).toInt().coerceAtLeast(1),
+                            if (isCashPayment) Color.parseColor("#CC78F59B") else Color.parseColor("#CC8DB8FF")
+                        )
+                    }
+                    elevation = 5f * density
                 }
 
                 val statusColumn = LinearLayout(this).apply {
@@ -3057,6 +3943,16 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                             LinearLayout.LayoutParams.MATCH_PARENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT
                         )
+                    )
+                    addView(
+                        paymentView,
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            (48 * density).toInt()
+                        ).apply {
+                            gravity = Gravity.CENTER_HORIZONTAL
+                            topMargin = (4 * density).toInt()
+                        }
                     )
                 }
 
@@ -3103,9 +3999,21 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 }
 
                 windowManager?.addView(root, params)
+                lastOverlayShownAtMs = SystemClock.elapsedRealtime()
                 overlayHoldUntilMs = SystemClock.elapsedRealtime() + overlayMinVisibleMs
                 overlayView = root
                 overlayCloseView = closeButton
+                overlayPaymentView = paymentView
+                currentOverlayIsReservation = isReservation
+                if (paymentDetectionPending && !isCashPayment) {
+                    updateOverlayPaymentBadge(null)
+                }
+                overlayMissingCardFrames = 0
+                MyAccessibilityService.onDecisionOverlayShown()
+                sendBroadcast(
+                    Intent(MyAccessibilityService.ACTION_DECISION_OVERLAY_SHOWN)
+                        .setPackage(packageName)
+                )
 
                 val shownOverlay = root
                 val shownClose = closeButton
@@ -3150,23 +4058,25 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
     }
 
     private fun showParsedRideAfterCleanCapture(ride: ParsedRide) {
-        pendingOverlayAfterCapture = ride
-
-        mainHandler.postDelayed({
-            try {
-                pendingOverlayAfterCapture?.let { parsed ->
-                    pendingOverlayAfterCapture = null
-                    overlaySuppressedForCapture = false
-                    Log.d(
-                        "TripValueOCR",
-                        "SHOW_OVERLAY_AFTER_CLEAN_CAPTURE fare=${parsed.fare} pickup=${parsed.pickup} trip=${parsed.trip}"
-                    )
-                    handleParsedRide(parsed)
-                }
-            } catch (e: Exception) {
-                Log.e("TripValueOCR", "showParsedRideAfterCleanCapture failed", e)
+        pendingOverlayAfterCapture = ride.copy(
+            isCashPayment = currentFrameCashPayment,
+            tripMinutes = ride.tripMinutes ?: currentFrameTripMinutes
+        )
+        try {
+            // Do not enqueue this behind Android's busy UI/OCR callback queue.
+            // The old 20 ms post could be delayed for seconds on real devices.
+            pendingOverlayAfterCapture?.let { parsed ->
+                pendingOverlayAfterCapture = null
+                overlaySuppressedForCapture = false
+                Log.d(
+                    "TripValueOCR",
+                    "SHOW_OVERLAY_AFTER_CLEAN_CAPTURE fare=${parsed.fare} pickup=${parsed.pickup} trip=${parsed.trip}"
+                )
+                handleParsedRide(parsed)
             }
-        }, 20L)
+        } catch (e: Exception) {
+            Log.e("TripValueOCR", "showParsedRideAfterCleanCapture failed", e)
+        }
     }
 
     private fun removeOverlay() {
@@ -3195,6 +4105,8 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         } finally {
             overlayView = null
             overlayCloseView = null
+            overlayPaymentView = null
+            currentOverlayIsReservation = false
         }
     }
 
@@ -3205,6 +4117,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         unconfirmedRideAtMs = 0L
         overlayGeneration += 1L
         overlayDismissedAtMs = SystemClock.elapsedRealtime()
+        suppressedFare = lastOverlayFare
         suppressedPickup = lastOverlayPickup
         suppressedTrip = lastOverlayTrip
         suppressOverlayUntilMs = SystemClock.elapsedRealtime() + 10_000L
@@ -3302,6 +4215,36 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         }
     }
 
+    private fun showMonitorStoppedNotification() {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+        val pendingIntent = launchIntent?.let {
+            PendingIntent.getActivity(
+                this,
+                3003,
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+        val notification = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle(
+                if (prefersArabic()) "توقفت مراقبة TripValue" else "TripValue monitoring stopped"
+            )
+            .setContentText(
+                if (prefersArabic()) {
+                    "افتح التطبيق واضغط ابدأ المراقبة قبل استقبال الرحلات"
+                } else {
+                    "Open the app and press Start Observation before receiving rides"
+                }
+            )
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .notify(3003, notification)
+    }
+
     private fun cleanupProjection() {
         removeOverlay()
 
@@ -3324,9 +4267,17 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         overlayGeneration += 1L
         pendingOverlayAfterCapture = null
         mainHandler.removeCallbacksAndMessages(null)
+        if (::handler.isInitialized) {
+            handler.removeCallbacks(tesseractIdleReleaseRunnable)
+        }
+        TesseractPriceReader.release()
         removeOverlay()
         if (activeInstance === this) {
             activeInstance = null
+        }
+        runCatching {
+            wakeLock?.takeIf { it.isHeld }?.release()
+            wakeLock = null
         }
         super.onDestroy()
 

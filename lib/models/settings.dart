@@ -42,7 +42,8 @@ class AppSettings {
   }) {
     return AppSettings(
       minimumRate: minimumRate ?? this.minimumRate,
-      maximumPickupDistance: maximumPickupDistance ?? this.maximumPickupDistance,
+      maximumPickupDistance:
+          maximumPickupDistance ?? this.maximumPickupDistance,
       minimumFare: minimumFare ?? this.minimumFare,
       useTotalDistance: useTotalDistance ?? this.useTotalDistance,
       arabicLanguage: arabicLanguage ?? this.arabicLanguage,

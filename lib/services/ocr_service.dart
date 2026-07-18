@@ -15,7 +15,8 @@ class OcrRideData {
 }
 
 class OcrService {
-  final TextRecognizer _recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+  final TextRecognizer _recognizer =
+      TextRecognizer(script: TextRecognitionScript.latin);
 
   Future<String> readTextFromImage(String imagePath) async {
     final inputImage = InputImage.fromFilePath(imagePath);
@@ -99,7 +100,8 @@ class OcrService {
       return results;
     }
 
-    final englishKmPattern = RegExp(r'(\d+(?:\.\d+)?)\s*km', caseSensitive: false);
+    final englishKmPattern =
+        RegExp(r'(\d+(?:\.\d+)?)\s*km', caseSensitive: false);
     for (final match in englishKmPattern.allMatches(text)) {
       final value = double.tryParse(match.group(1)!);
       if (value != null) results.add(value);

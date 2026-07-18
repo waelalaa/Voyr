@@ -6,6 +6,10 @@ import '../models/ride.dart';
 import '../models/settings.dart';
 
 class LocalStorage {
+  Future<void> init() async {
+    await SharedPreferences.getInstance();
+  }
+
   static const String _keyMinRate = 'min_rate';
   static const String _keyMaxPickup = 'max_pickup';
   static const String _keyMinFare = 'min_fare';

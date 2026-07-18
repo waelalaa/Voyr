@@ -99,6 +99,16 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "getPendingAcceptedRides" -> {
+                    result.success(DurableRideEventStore.pending(this))
+                }
+
+                "ackAcceptedRide" -> {
+                    val eventId = call.argument<String>("eventId").orEmpty()
+                    DurableRideEventStore.acknowledge(this, eventId)
+                    result.success(true)
+                }
+
                 "openUberDriver" -> {
                     val launchIntent = packageManager
                         .getLaunchIntentForPackage("com.ubercab.driver")

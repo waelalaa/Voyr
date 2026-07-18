@@ -6,7 +6,6 @@ import android.util.Log
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.io.FileOutputStream
-import kotlin.math.roundToInt
 
 /**
  * Lightweight Arabic/Indic digit OCR for TripValue fare crop only.
@@ -41,6 +40,24 @@ object TesseractPriceReader {
     private var tess: TessBaseAPI? = null
     private var isReady = false
     private var lastInitError: String? = null
+    private const val DIGIT_WHITELIST =
+        "0123456789\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669\u066B\u060C.,"
+
+    fun warmUp(context: Context) {
+        ensureReady(context.applicationContext)
+    }
+
+    @Synchronized
+    fun release() {
+        try {
+            tess?.end()
+        } catch (_: Exception) {
+        } finally {
+            tess = null
+            isReady = false
+        }
+        Log.d(TAG, "TESS_RELEASED")
+    }
 
     @Synchronized
     fun readFare(
@@ -56,9 +73,8 @@ object TesseractPriceReader {
             return null
         }
 
+        val processed = preprocessForTess(bitmap)
         return try {
-            val processed = preprocessForTess(bitmap)
-
             val api = tess ?: return null
             api.setImage(processed)
             val raw = api.utF8Text.orEmpty()
@@ -75,6 +91,44 @@ object TesseractPriceReader {
         } catch (e: Exception) {
             Log.e(TAG, "TESS_READ_FAILED", e)
             null
+        } finally {
+            if (!processed.isRecycled) processed.recycle()
+        }
+    }
+
+    @Synchronized
+    fun containsArabicCashLabel(context: Context, bitmap: Bitmap?): Boolean {
+        if (bitmap == null || !ensureReady(context)) return false
+        return try {
+            val processed = preprocessForTess(bitmap)
+            val api = tess ?: return false
+            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
+            api.setVariable(
+                TessBaseAPI.VAR_CHAR_WHITELIST,
+                "\u0627\u0644\u062f\u0641\u0639\u0646\u0642\u064a\u0649\u064b\u064e\u0650\u0652 "
+            )
+            api.setImage(processed)
+            val raw = api.utF8Text.orEmpty()
+            api.clear()
+            processed.recycle()
+            val normalized = raw
+                .replace("\u0640", "")
+                .replace(Regex("""[\u064B-\u065F\s]"""), "")
+
+            // This exact, repeatable Cube-OCR signature is produced by the
+            // compact Arabic Uber cash pill used on the 69 EGP sample. Keep it
+            // deliberately narrow: generic "الدفع + noise" must remain Visa.
+            val compactCashSignature = "\u0627\u0644\u062f\u0641\u0639\u0627\u0644\u0646\u0633\u0645\u0631\u0631\u0646"
+            val cash = normalized.contains("\u0646\u0642\u062f") ||
+                normalized == compactCashSignature
+            Log.d(TAG, "TESS_PAYMENT_RAW=$raw normalized=$normalized cash=$cash")
+            cash
+        } catch (e: Exception) {
+            Log.e(TAG, "TESS_PAYMENT_FAILED", e)
+            false
+        } finally {
+            tess?.setVariable(TessBaseAPI.VAR_CHAR_WHITELIST, DIGIT_WHITELIST)
+            tess?.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
         }
     }
 
@@ -102,7 +156,7 @@ object TesseractPriceReader {
             // Whitelist Arabic-Indic + Western digits and separators only.
             api.setVariable(
                 TessBaseAPI.VAR_CHAR_WHITELIST,
-                "0123456789\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669\u066B\u060C.,"
+                DIGIT_WHITELIST
             )
 
             tess = api
@@ -164,21 +218,22 @@ object TesseractPriceReader {
             src.copy(Bitmap.Config.ARGB_8888, false)
         }
 
-        val out = Bitmap.createBitmap(scaled.width, scaled.height, Bitmap.Config.ARGB_8888)
-
-        for (y in 0 until scaled.height) {
-            for (x in 0 until scaled.width) {
-                val c = scaled.getPixel(x, y)
-                val r = (c shr 16) and 0xff
-                val g = (c shr 8) and 0xff
-                val b = c and 0xff
-                val gray = (r * 0.299 + g * 0.587 + b * 0.114).roundToInt()
-
-                // Strong black/white threshold. Uber fare is high contrast.
-                val bw = if (gray < 150) 0xff000000.toInt() else 0xffffffff.toInt()
-                out.setPixel(x, y, bw)
-            }
+        val width = scaled.width
+        val height = scaled.height
+        val pixels = IntArray(width * height)
+        scaled.getPixels(pixels, 0, width, 0, 0, width, height)
+        for (index in pixels.indices) {
+            val c = pixels[index]
+            val r = (c shr 16) and 0xff
+            val g = (c shr 8) and 0xff
+            val b = c and 0xff
+            val gray = (r * 299 + g * 587 + b * 114) / 1000
+            pixels[index] =
+                if (gray < 150) 0xff000000.toInt() else 0xffffffff.toInt()
         }
+        val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, width, 0, 0, width, height)
+        if (scaled !== src && !scaled.isRecycled) scaled.recycle()
 
         return out
     }
@@ -195,6 +250,7 @@ object TesseractPriceReader {
             .replace("\u0667", "7")
             .replace("\u0668", "8")
             .replace("\u0669", "9")
+            .replace("\u066C", "")
             .replace("\u066B", ".")
             .replace("\u060C", ".")
             .replace(",", ".")

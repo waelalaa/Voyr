@@ -6,6 +6,7 @@ data class PendingRide(
     val trip: Double,
     val rate: Double,
     val isGood: Boolean,
+    val isReservation: Boolean = false,
     val pickupMinutes: Int? = null,
     val tripMinutes: Int? = null,
     val detectedAt: Long = System.currentTimeMillis()
@@ -15,7 +16,8 @@ data class PendingRide(
         "pickup" to pickup,
         "trip" to trip,
         "rate" to rate,
-        "isGood" to isGood
+        "isGood" to isGood,
+        "isReservation" to isReservation
     ).apply {
         pickupMinutes?.let { put("pickupMinutes", it) }
         tripMinutes?.let { put("tripMinutes", it) }
@@ -23,7 +25,12 @@ data class PendingRide(
 }
 
 object PendingRideStore {
-    private const val MAX_AGE_MS = 25_000L
+    // An Uber request card is short-lived. Keeping it for 90 seconds allowed
+    // a later Accept/X action to reuse a previous offer after rapid cards or
+    // while another trip was active. The decision state copies a card before
+    // waiting for Uber's destination screen, so this hand-off cache only
+    // needs to cover the visible request itself.
+    private const val MAX_AGE_MS = 20_000L
     private var pending: PendingRide? = null
 
     @Synchronized

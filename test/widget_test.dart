@@ -11,9 +11,15 @@ import 'package:tripvalue/screens/settings_screen.dart';
 import 'package:tripvalue/screens/splash_screen.dart';
 import 'package:tripvalue/screens/trip_analyzer_screen.dart';
 import 'package:tripvalue/services/analyzer_service.dart';
+import 'package:tripvalue/services/history_csv_exporter.dart';
 import 'package:tripvalue/storage/ride_history_store.dart';
 
 void main() {
+  Future<void> finishSplash(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 2350));
+    await tester.pump(const Duration(milliseconds: 300));
+  }
+
   test('Dashboard only persists explicitly confirmed ride events', () {
     expect(
       DashboardScreen.shouldPersistRideEvent({
@@ -45,6 +51,20 @@ void main() {
     );
   });
 
+  test('Daily target saves once and notifies live listeners', () async {
+    SharedPreferences.setMockInitialValues({});
+    final before = AnalyzerSettings.changeNotifier.value;
+
+    await AnalyzerSettings.saveValue(
+      AnalyzerSettings.dailyTargetKey,
+      1500,
+    );
+
+    final loaded = await AnalyzerSettings.load();
+    expect(loaded.dailyTarget, 1500);
+    expect(AnalyzerSettings.changeNotifier.value, before + 1);
+  });
+
   test('History only loads explicitly confirmed rides', () async {
     SharedPreferences.setMockInitialValues({});
     final store = RideHistoryStore();
@@ -73,23 +93,130 @@ void main() {
     expect(rides.single.fare, 200);
   });
 
-  testWidgets('TripValue dashboard opens', (tester) async {
+  test('Native ride event is persisted only once across recovery', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = RideHistoryStore();
+    final acceptedAt = DateTime(2026, 7, 12, 9, 15);
+    final ride = Ride(
+      fare: 120,
+      pickupKm: 2,
+      tripKm: 10,
+      rate: 10,
+      isGood: true,
+      createdAt: acceptedAt,
+      isExplicitDecision: true,
+      sourceEventId: 'accepted-event-1',
+    );
+
+    expect(await store.addIfAbsent(ride), isTrue);
+    expect(await store.addIfAbsent(ride), isFalse);
+
+    final rides = await store.load();
+    expect(rides, hasLength(1));
+    expect(rides.single.sourceEventId, 'accepted-event-1');
+    expect(rides.single.createdAt, acceptedAt);
+  });
+
+  test('History CSV exports the selected day with its bonus', () {
+    final csv = HistoryCsvExporter.build(
+      rides: [
+        Ride(
+          fare: 100,
+          pickupKm: 2,
+          tripKm: 8,
+          rate: 10,
+          isGood: true,
+          createdAt: DateTime(2026, 7, 12, 9, 30),
+          isExplicitDecision: true,
+        ),
+        Ride(
+          fare: 200,
+          pickupKm: 3,
+          tripKm: 17,
+          rate: 10,
+          isGood: true,
+          createdAt: DateTime(2026, 7, 13, 10, 45),
+          isExplicitDecision: true,
+        ),
+      ],
+      dailyBonuses: const {
+        '2026-07-12': 50,
+        '2026-07-13': 75,
+      },
+      selectedDay: DateTime(2026, 7, 12),
+    );
+
+    expect(csv, contains('2026-07-12,09:30:00,100.00'));
+    expect(csv, contains('Bonus,2026-07-12'));
+    expect(csv, contains('50.00'));
+    expect(csv, isNot(contains('2026-07-13,10:45:00')));
+    expect(csv, isNot(contains('75.00')));
+  });
+
+  test('Clearing history removes rides and daily bonuses', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = RideHistoryStore();
+    await store.add(Ride(
+      fare: 100,
+      pickupKm: 2,
+      tripKm: 8,
+      rate: 10,
+      isGood: true,
+      isExplicitDecision: true,
+    ));
+    await store.setDailyBonus('2026-07-13', 75);
+
+    await store.clear();
+
+    expect(await store.load(), isEmpty);
+    expect(await store.loadDailyBonuses(), isEmpty);
+  });
+
+  testWidgets('TripValue opens login when there is no session', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(
       MaterialApp(
         home: SplashScreen(
           isLoggedInOverride: () async => false,
-          loginBuilder: (_) => const Scaffold(
-            body: Center(child: Text('TEST LOGIN')),
-          ),
         ),
       ),
     );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 2350));
-    await tester.pump(const Duration(milliseconds: 300));
+    await finishSplash(tester);
 
-    expect(find.text('TEST LOGIN'), findsOneWidget);
+    expect(find.text('Welcome Back'), findsOneWidget);
+    expect(find.text('Login'), findsOneWidget);
+  });
+
+  testWidgets('Unauthenticated Splash routes to Login without Supabase',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SplashScreen(
+          isLoggedInOverride: () async => false,
+          loginBuilder: (_) => const Scaffold(body: Text('FAKE LOGIN')),
+        ),
+      ),
+    );
+
+    await finishSplash(tester);
+    expect(find.text('FAKE LOGIN'), findsOneWidget);
+  });
+
+  testWidgets('Authenticated Splash routes to Subscription Guard',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SplashScreen(
+          isLoggedInOverride: () async => true,
+          subscriptionGuardBuilder: (_) =>
+              const Scaffold(body: Text('FAKE SUBSCRIPTION GUARD')),
+        ),
+      ),
+    );
+
+    await finishSplash(tester);
+    expect(find.text('FAKE SUBSCRIPTION GUARD'), findsOneWidget);
+    expect(find.byType(DashboardScreen), findsNothing);
   });
 
   testWidgets('History screen reloads when a new ride is added',

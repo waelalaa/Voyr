@@ -1,9 +1,14 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/language_controller.dart';
 import '../models/ride.dart';
+import '../services/history_csv_exporter.dart';
 import '../storage/ride_history_store.dart';
 import '../widgets/stat_tile.dart';
 import '../widgets/tv_card.dart';
@@ -21,7 +26,9 @@ class _HistoryScreenState extends State<HistoryScreen>
   late Future<List<Ride>> future = store.load();
   bool clearing = false;
   bool refreshing = false;
+  bool exporting = false;
   DateTime? selectedDay;
+  Map<String, double> dailyBonuses = {};
 
   @override
   void initState() {
@@ -29,6 +36,7 @@ class _HistoryScreenState extends State<HistoryScreen>
     WidgetsBinding.instance.addObserver(this);
     languageController.addListener(_onLanguageChanged);
     store.changeNotifier.addListener(_onStoreChanged);
+    Future<void>.microtask(_loadDailyBonuses);
   }
 
   void _onLanguageChanged() {
@@ -53,14 +61,23 @@ class _HistoryScreenState extends State<HistoryScreen>
   Future<void> reload() async {
     if (!mounted) return;
     final next = store.load();
+    final bonuses = await store.loadDailyBonuses();
     if (mounted) {
       setState(() {
         future = next;
+        dailyBonuses = bonuses;
       });
     } else {
       future = next;
+      dailyBonuses = bonuses;
     }
     await next;
+  }
+
+  Future<void> _loadDailyBonuses() async {
+    final bonuses = await store.loadDailyBonuses();
+    if (!mounted) return;
+    setState(() => dailyBonuses = bonuses);
   }
 
   Future<void> refreshFromButton() async {
@@ -73,9 +90,220 @@ class _HistoryScreenState extends State<HistoryScreen>
     }
   }
 
+  Future<void> exportHistory() async {
+    if (exporting) return;
+    final ar = languageController.isArabic;
+    setState(() => exporting = true);
+    try {
+      final allRides = await store.load();
+      final bonuses = await store.loadDailyBonuses();
+      final rides = selectedDay == null
+          ? allRides
+          : allRides
+              .where((ride) => isSameDay(ride.createdAt, selectedDay!))
+              .toList();
+      final bonus = selectedDay == null
+          ? bonuses.values.fold<double>(0, (sum, value) => sum + value)
+          : bonuses[dayKey(selectedDay!)] ?? 0.0;
+      if (rides.isEmpty && bonus <= 0) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(ar
+                ? 'لا توجد بيانات لتصديرها في الفترة المختارة.'
+                : 'There is no data to export for the selected period.'),
+          ),
+        );
+        return;
+      }
+
+      final csv = HistoryCsvExporter.build(
+        rides: allRides,
+        dailyBonuses: bonuses,
+        selectedDay: selectedDay,
+      );
+      final directory = await getTemporaryDirectory();
+      final file = File(
+        '${directory.path}${Platform.pathSeparator}'
+        '${HistoryCsvExporter.fileName(selectedDay)}',
+      );
+      await file.writeAsString('\uFEFF$csv', encoding: utf8, flush: true);
+      await Share.shareXFiles(
+        [XFile(file.path, mimeType: 'text/csv')],
+        subject: ar ? 'سجل رحلات TripValue' : 'TripValue ride history',
+        text: selectedDay == null
+            ? (ar ? 'نسخة من سجل كل الرحلات' : 'All TripValue rides')
+            : (ar
+                ? 'نسخة من رحلات يوم ${dayKey(selectedDay!)}'
+                : 'TripValue rides for ${dayKey(selectedDay!)}'),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(ar
+              ? 'تعذر تصدير السجل. حاول مرة أخرى.'
+              : 'Could not export history. Please try again.'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => exporting = false);
+    }
+  }
+
   void _onStoreChanged() {
     if (!mounted) return;
     Future<void>.microtask(reload);
+  }
+
+  Future<void> addRideManually() async {
+    final ar = languageController.isArabic;
+    final fareController = TextEditingController();
+    final pickupController = TextEditingController(text: '0.0');
+    final tripController = TextEditingController();
+    DateTime selectedManualDay = selectedDay ?? dayOnly(DateTime.now());
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          scrollable: true,
+          title: Text(ar ? 'إضافة رحلة يدويًا' : 'Add ride manually'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.calendar_month_rounded),
+                title: Text(ar ? 'يوم الرحلة' : 'Ride day'),
+                subtitle: Text(
+                  '${selectedManualDay.day.toString().padLeft(2, '0')}/'
+                  '${selectedManualDay.month.toString().padLeft(2, '0')}/'
+                  '${selectedManualDay.year}',
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    final now = DateTime.now();
+                    final today = DateTime(now.year, now.month, now.day);
+                    final picked = await showDatePicker(
+                      context: dialogContext,
+                      initialDate: selectedManualDay,
+                      firstDate:
+                          DateTime(today.year - 2, today.month, today.day),
+                      lastDate:
+                          DateTime(today.year + 1, today.month, today.day),
+                    );
+                    if (picked == null) return;
+                    setDialogState(() => selectedManualDay = dayOnly(picked));
+                  },
+                  child: Text(ar ? 'تغيير' : 'Change'),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: fareController,
+                autofocus: true,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText: ar ? 'سعر الرحلة' : 'Ride fare',
+                  suffixText: ar ? 'ج.م' : 'EGP',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: pickupController,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText: ar ? 'مسافة الوصول' : 'Pickup distance',
+                  suffixText: ar ? 'كم' : 'km',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: tripController,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText: ar ? 'مسافة الرحلة' : 'Trip distance',
+                  suffixText: ar ? 'كم' : 'km',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: Text(ar ? 'إلغاء' : 'Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              icon: const Icon(Icons.add_rounded),
+              label: Text(ar ? 'إضافة' : 'Add'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    double? numberOf(String value) => double.tryParse(
+          value
+              .trim()
+              .replaceAll('٬', '')
+              .replaceAll('٫', '.')
+              .replaceAll(',', '.'),
+        );
+    final fare = numberOf(fareController.text);
+    final pickup = numberOf(pickupController.text);
+    final trip = numberOf(tripController.text);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    fareController.dispose();
+    pickupController.dispose();
+    tripController.dispose();
+    if (result != true) return;
+    if (fare == null ||
+        fare <= 0 ||
+        pickup == null ||
+        pickup < 0 ||
+        trip == null ||
+        trip <= 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text(
+                ar ? 'أدخل بيانات رحلة صحيحة' : 'Enter valid ride values')),
+      );
+      return;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    final minimumRate =
+        (prefs.getInt('evaluation_min_rate_tenths') ?? 80) / 10.0;
+    final includePickup = prefs.getBool('evaluation_include_pickup') ?? true;
+    final ratedDistance = includePickup ? pickup + trip : trip;
+    final rate = fare / ratedDistance.clamp(0.1, double.infinity);
+    final now = DateTime.now();
+    final createdAt = DateTime(
+      selectedManualDay.year,
+      selectedManualDay.month,
+      selectedManualDay.day,
+      now.hour,
+      now.minute,
+      now.second,
+      now.millisecond,
+      now.microsecond,
+    );
+    await store.add(Ride(
+      fare: fare,
+      pickupKm: pickup,
+      tripKm: trip,
+      rate: rate,
+      isGood: rate >= minimumRate,
+      createdAt: createdAt,
+      isExplicitDecision: true,
+    ));
+    if (!mounted) return;
+    await reload();
   }
 
   Future<void> chooseDay(List<Ride> rides) async {
@@ -107,7 +335,73 @@ class _HistoryScreenState extends State<HistoryScreen>
     return DateTime(local.year, local.month, local.day);
   }
 
+  String dayKey(DateTime value) {
+    final day = dayOnly(value);
+    return '${day.year.toString().padLeft(4, '0')}-'
+        '${day.month.toString().padLeft(2, '0')}-'
+        '${day.day.toString().padLeft(2, '0')}';
+  }
+
   bool isSameDay(DateTime value, DateTime day) => dayOnly(value) == day;
+
+  Future<void> editDailyBonus(DateTime day) async {
+    final ar = languageController.isArabic;
+    final key = dayKey(day);
+    final controller = TextEditingController(
+      text: (dailyBonuses[key] ?? 0) > 0
+          ? dailyBonuses[key]!.toStringAsFixed(2)
+          : '',
+    );
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(ar ? 'بونص اليوم' : 'Daily bonus'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: InputDecoration(
+            labelText: ar ? 'مبلغ البونص' : 'Bonus amount',
+            suffixText: ar ? 'ج.م' : 'EGP',
+            helperText: ar
+                ? 'اتركها فاضية أو 0 لمسح البونص'
+                : 'Leave empty or 0 to remove the bonus',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(ar ? 'إلغاء' : 'Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text),
+            child: Text(ar ? 'حفظ' : 'Save'),
+          ),
+        ],
+      ),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    controller.dispose();
+    if (result == null) return;
+    final normalized = result
+        .trim()
+        .replaceAll('٬', '')
+        .replaceAll('٫', '.')
+        .replaceAll(',', '.');
+    final value = normalized.isEmpty ? 0.0 : double.tryParse(normalized);
+    if (value == null || value < 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text(
+                ar ? 'أدخل مبلغ بونص صحيح' : 'Enter a valid bonus amount')),
+      );
+      return;
+    }
+    await store.setDailyBonus(key, value);
+    if (!mounted) return;
+    await reload();
+  }
 
   Future<void> clear() async {
     final ar = languageController.isArabic;
@@ -305,6 +599,7 @@ class _HistoryScreenState extends State<HistoryScreen>
     final ar = languageController.isArabic;
 
     return Scaffold(
+      floatingActionButton: null,
       appBar: AppBar(
         title: Text(ar ? 'سجل الرحلات' : 'History',
             style: const TextStyle(fontWeight: FontWeight.w900)),
@@ -318,6 +613,18 @@ class _HistoryScreenState extends State<HistoryScreen>
                     child: CircularProgressIndicator(strokeWidth: 2.3),
                   )
                 : const Icon(Icons.refresh_rounded),
+          ),
+          IconButton(
+            tooltip: selectedDay == null
+                ? (ar ? 'تصدير كل السجل' : 'Export all history')
+                : (ar ? 'تصدير اليوم المختار' : 'Export selected day'),
+            onPressed: exporting ? null : exportHistory,
+            icon: exporting
+                ? const SizedBox.square(
+                    dimension: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2.3),
+                  )
+                : const Icon(Icons.file_download_outlined),
           ),
           IconButton(
             tooltip: ar ? 'مسح السجل' : 'Clear history',
@@ -340,7 +647,12 @@ class _HistoryScreenState extends State<HistoryScreen>
               : allRides
                   .where((ride) => isSameDay(ride.createdAt, selectedDay!))
                   .toList();
-          final revenue = rides.fold<double>(0, (s, r) => s + r.effectiveFare);
+          final rideRevenue =
+              rides.fold<double>(0, (s, r) => s + r.effectiveFare);
+          final bonus = selectedDay == null
+              ? dailyBonuses.values.fold<double>(0, (s, value) => s + value)
+              : dailyBonuses[dayKey(selectedDay!)] ?? 0.0;
+          final revenue = rideRevenue + bonus;
           final good = rides.where((r) => r.isGood).length;
           final bad = rides.length - good;
           return RefreshIndicator(
@@ -354,6 +666,7 @@ class _HistoryScreenState extends State<HistoryScreen>
                   _HistoryDayFilter(
                     rides: allRides,
                     selectedDay: selectedDay,
+                    bonusDays: dailyBonuses.keys.toSet(),
                     ar: ar,
                     onSelected: (day) => setState(() => selectedDay = day),
                     onCalendar: () => chooseDay(allRides),
@@ -381,6 +694,76 @@ class _HistoryScreenState extends State<HistoryScreen>
                         ? '${revenue.toStringAsFixed(0)} ج.م'
                         : '${revenue.toStringAsFixed(0)} EGP',
                     icon: Icons.payments_rounded,
+                  ),
+                  if (bonus > 0 || selectedDay != null) ...[
+                    const SizedBox(height: 12),
+                    TvCard(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 12),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.card_giftcard_rounded,
+                            color: bonus > 0
+                                ? Colors.amberAccent
+                                : const Color(0xFF91A4B7),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  ar ? 'بونص اليوم' : 'Daily bonus',
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w900),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  selectedDay == null
+                                      ? (ar
+                                          ? 'إجمالي بونص كل الأيام: ${bonus.toStringAsFixed(0)} ج.م'
+                                          : 'All-days bonus total: ${bonus.toStringAsFixed(0)} EGP')
+                                      : (bonus > 0
+                                          ? (ar
+                                              ? '+ ${bonus.toStringAsFixed(0)} ج.م مضاف للإيراد'
+                                              : '+ ${bonus.toStringAsFixed(0)} EGP added to revenue')
+                                          : (ar
+                                              ? 'لا يوجد بونص لهذا اليوم'
+                                              : 'No bonus for this day')),
+                                  style:
+                                      const TextStyle(color: Color(0xFF91A4B7)),
+                                ),
+                              ],
+                            ),
+                          ),
+                          FilledButton.tonalIcon(
+                            onPressed: selectedDay == null
+                                ? null
+                                : () => editDailyBonus(selectedDay!),
+                            icon: const Icon(Icons.edit_rounded, size: 18),
+                            label: Text(selectedDay == null
+                                ? (ar ? 'اختر يوم' : 'Pick day')
+                                : (ar ? 'تعديل' : 'Edit')),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: addRideManually,
+                      icon: const Icon(Icons.add_road_rounded),
+                      label: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          ar ? 'إضافة رحلة' : 'Add ride',
+                          style: const TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ),
                   ),
                   const SizedBox(height: 16),
                   _PerformanceCard(rides: rides),
@@ -414,6 +797,7 @@ class _HistoryScreenState extends State<HistoryScreen>
 class _HistoryDayFilter extends StatelessWidget {
   final List<Ride> rides;
   final DateTime? selectedDay;
+  final Set<String> bonusDays;
   final bool ar;
   final ValueChanged<DateTime?> onSelected;
   final VoidCallback onCalendar;
@@ -421,6 +805,7 @@ class _HistoryDayFilter extends StatelessWidget {
   const _HistoryDayFilter({
     required this.rides,
     required this.selectedDay,
+    required this.bonusDays,
     required this.ar,
     required this.onSelected,
     required this.onCalendar,
@@ -428,13 +813,23 @@ class _HistoryDayFilter extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final days = rides
-        .map((ride) {
-          final local = ride.createdAt.toLocal();
-          return DateTime(local.year, local.month, local.day);
-        })
-        .toSet()
-        .toList()
+    DateTime? parseDayKey(String key) {
+      final parts = key.split('-');
+      if (parts.length != 3) return null;
+      final year = int.tryParse(parts[0]);
+      final month = int.tryParse(parts[1]);
+      final day = int.tryParse(parts[2]);
+      if (year == null || month == null || day == null) return null;
+      return DateTime(year, month, day);
+    }
+
+    final days = {
+      ...rides.map((ride) {
+        final local = ride.createdAt.toLocal();
+        return DateTime(local.year, local.month, local.day);
+      }),
+      ...bonusDays.map(parseDayKey).whereType<DateTime>(),
+    }.toList()
       ..sort((a, b) => b.compareTo(a));
     if (selectedDay != null && !days.contains(selectedDay)) {
       days.insert(0, selectedDay!);
@@ -933,7 +1328,7 @@ class _RideItem extends StatelessWidget {
     final ar = languageController.isArabic;
     final createdAt = ride.createdAt.toLocal();
     final date =
-        '${_twoDigits(createdAt.day)}/${_twoDigits(createdAt.month)}/${createdAt.year} • '
+        '${_twoDigits(createdAt.day)}/${_twoDigits(createdAt.month)}/${createdAt.year} | '
         '${_twoDigits(createdAt.hour)}:${_twoDigits(createdAt.minute)}';
     return TvCard(
         child: Row(children: [
@@ -951,8 +1346,8 @@ class _RideItem extends StatelessWidget {
         Text(
           ride.finalFare == null
               ? (ar
-                  ? 'العرض ${ride.fare.toStringAsFixed(2)} ج.م • ${ride.rate.toStringAsFixed(2)} ج.م/كم'
-                  : 'Offer ${ride.fare.toStringAsFixed(2)} EGP • ${ride.rate.toStringAsFixed(2)} EGP/km')
+                  ? 'العرض ${ride.fare.toStringAsFixed(2)} ج.م | ${ride.rate.toStringAsFixed(2)} ج.م/كم'
+                  : 'Offer ${ride.fare.toStringAsFixed(2)} EGP | ${ride.rate.toStringAsFixed(2)} EGP/km')
               : (ar
                   ? 'العرض: ${ride.fare.toStringAsFixed(2)} ج.م'
                   : 'Offer: ${ride.fare.toStringAsFixed(2)} EGP'),
@@ -962,8 +1357,8 @@ class _RideItem extends StatelessWidget {
           const SizedBox(height: 3),
           Text(
             ar
-                ? 'النهائي: ${ride.finalFare!.toStringAsFixed(2)} ج.م • ${ride.effectiveRate.toStringAsFixed(2)} ج.م/كم'
-                : 'Final: ${ride.finalFare!.toStringAsFixed(2)} EGP • ${ride.effectiveRate.toStringAsFixed(2)} EGP/km',
+                ? 'النهائي: ${ride.finalFare!.toStringAsFixed(2)} ج.م | ${ride.effectiveRate.toStringAsFixed(2)} ج.م/كم'
+                : 'Final: ${ride.finalFare!.toStringAsFixed(2)} EGP | ${ride.effectiveRate.toStringAsFixed(2)} EGP/km',
             style: const TextStyle(
               color: Colors.amberAccent,
               fontWeight: FontWeight.w800,
@@ -973,8 +1368,8 @@ class _RideItem extends StatelessWidget {
         const SizedBox(height: 3),
         Text(
             ar
-                ? 'الاستلام ${ride.pickupKm.toStringAsFixed(1)} كم • الرحلة ${ride.tripKm.toStringAsFixed(1)} كم'
-                : 'Pickup ${ride.pickupKm.toStringAsFixed(1)} km • Trip ${ride.tripKm.toStringAsFixed(1)} km',
+                ? 'الاستلام ${ride.pickupKm.toStringAsFixed(1)} كم | الرحلة ${ride.tripKm.toStringAsFixed(1)} كم'
+                : 'Pickup ${ride.pickupKm.toStringAsFixed(1)} km | Trip ${ride.tripKm.toStringAsFixed(1)} km',
             style: const TextStyle(color: Color(0xFF91A4B7))),
         const SizedBox(height: 3),
         Wrap(

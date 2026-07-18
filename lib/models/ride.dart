@@ -13,6 +13,8 @@ class Ride {
   final double? fuelConsumptionPer100Km;
   final double? maintenanceCostPerKm;
   final bool? isExplicitDecision;
+  final String? sourceEventId;
+  final bool isReservation;
 
   Ride({
     required this.fare,
@@ -31,6 +33,8 @@ class Ride {
     this.fuelConsumptionPer100Km,
     this.maintenanceCostPerKm,
     this.isExplicitDecision,
+    this.sourceEventId,
+    this.isReservation = false,
 
     // Old names - compatibility
     double? pickupDistance,
@@ -88,6 +92,8 @@ class Ride {
         fuelConsumptionPer100Km: fuelConsumptionPer100Km,
         maintenanceCostPerKm: maintenanceCostPerKm,
         isExplicitDecision: isExplicitDecision,
+        sourceEventId: sourceEventId,
+        isReservation: isReservation,
       );
 
   Ride withHistoryEdits({
@@ -112,6 +118,8 @@ class Ride {
       fuelConsumptionPer100Km: fuelConsumptionPer100Km,
       maintenanceCostPerKm: maintenanceCostPerKm,
       isExplicitDecision: isExplicitDecision,
+      sourceEventId: sourceEventId,
+      isReservation: isReservation,
     );
   }
 
@@ -131,6 +139,8 @@ class Ride {
         'fuelConsumptionPer100Km': fuelConsumptionPer100Km,
         'maintenanceCostPerKm': maintenanceCostPerKm,
         'isExplicitDecision': isExplicitDecision,
+        'sourceEventId': sourceEventId,
+        'isReservation': isReservation,
 
         // Old keys - keep old storage/history working.
         'pickupDistance': pickupKm,
@@ -185,6 +195,8 @@ class Ride {
       isExplicitDecision: json['isExplicitDecision'] is bool
           ? json['isExplicitDecision'] as bool
           : null,
+      sourceEventId: json['sourceEventId']?.toString(),
+      isReservation: json['isReservation'] == true,
     );
   }
 

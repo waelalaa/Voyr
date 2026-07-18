@@ -107,7 +107,7 @@ object PricePatternReader {
     }
 
     private fun isSensibleFare(value: Double, pickup: Double?, trip: Double?): Boolean {
-        if (value !in 20.0..1500.0) return false
+        if (value !in 20.0..7000.0) return false
         if (value in 3.5..5.0) return false
 
         if (pickup != null && trip != null) {
@@ -191,7 +191,7 @@ object PricePatternReader {
         }
 
         return results
-            .filter { it.value in 10.0..1500.0 }
+            .filter { it.value in 10.0..7000.0 }
             .filter { it.value !in 3.5..5.0 }
             .filter { isSensibleFare(it.value, pickup, trip) }
     }
@@ -202,6 +202,7 @@ object PricePatternReader {
             .replace("٣", "3").replace("٤", "4").replace("٥", "5")
             .replace("٦", "6").replace("٧", "7").replace("٨", "8")
             .replace("٩", "9")
+            .replace("٬", "")
             .replace("٫", ".")
             .replace("،", ".")
             .replace(",", ".")
@@ -320,7 +321,7 @@ object PricePatternReader {
         }
 
         return results
-            .filter { it.first in 10.0..1500.0 }
+            .filter { it.first in 10.0..7000.0 }
             .distinctBy { "%.2f".format(it.first) + it.second }
     }
 

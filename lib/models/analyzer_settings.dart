@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'ride.dart';
@@ -9,6 +10,7 @@ class AnalyzerSettings {
   static const consumptionKey = 'analyzer_fuel_consumption_per_100km';
   static const maintenanceKey = 'analyzer_maintenance_cost_per_km';
   static const dailyTargetKey = 'analyzer_daily_target';
+  static final ValueNotifier<int> changeNotifier = ValueNotifier<int>(0);
 
   final double fuelPricePerLiter;
   final double fuelConsumptionPer100Km;
@@ -32,6 +34,12 @@ class AnalyzerSettings {
       maintenanceCostPerKm: prefs.getDouble(maintenanceKey) ?? 0,
       dailyTarget: prefs.getDouble(dailyTargetKey) ?? 0,
     );
+  }
+
+  static Future<void> saveValue(String key, double value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(key, value);
+    changeNotifier.value += 1;
   }
 }
 

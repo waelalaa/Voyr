@@ -42,7 +42,12 @@ object ArabicDigitImageReader {
         val pixels: BooleanArray,
         val darkPixelCount: Int
     )
-    private data class Match(val digit: Char, val score: Double)
+    private data class Match(
+        val digit: Char,
+        val score: Double,
+        val alternateDigit: Char,
+        val alternateScore: Double
+    )
     private data class FareCandidate(
         val value: Double,
         val digits: String,
@@ -58,7 +63,8 @@ object ArabicDigitImageReader {
         source: Bitmap,
         fareRect: Rect,
         pickup: Double,
-        trip: Double
+        trip: Double,
+        reservationMode: Boolean = false
     ): Double? {
         val startedAtMs = SystemClock.elapsedRealtime()
         val safeRect = Rect(
@@ -127,7 +133,7 @@ object ArabicDigitImageReader {
 
                     val digits = matches.joinToString("") { it.digit.toString() }
                     val value = digits.toDoubleOrNull() ?: continue
-                    if (!isPlausible(value, pickup, trip)) continue
+                    if (!isPlausible(value, pickup, trip, reservationMode)) continue
 
                     Log.d(
                         TAG,
@@ -176,7 +182,7 @@ object ArabicDigitImageReader {
                     val valueText = digits.dropLast(2) + "." + digits.takeLast(2)
                     if (!Regex("""\d{2,4}\.\d{2}""").matches(valueText)) continue
                     val value = valueText.toDoubleOrNull() ?: continue
-                    if (!isPlausible(value, pickup, trip)) continue
+                    if (!isPlausible(value, pickup, trip, reservationMode)) continue
 
                     val minScore = matches.minOf { it.score }
                     val averageScore = matches.map { it.score }.average()
@@ -199,7 +205,19 @@ object ArabicDigitImageReader {
                 }
             }
 
-            val best = candidates.maxByOrNull { it.quality }
+            val best = if (reservationMode) {
+                // When both 21.03 and 221.03 are valid interpretations of the
+                // same glyph row, a reservation must retain the clear leading
+                // digit. The dedicated fare crop and two-frame confirmation
+                // make the longer candidate authoritative.
+                candidates.maxWithOrNull(
+                    compareBy<FareCandidate> { it.digits.length }
+                        .thenBy { it.quality }
+                        .thenBy { it.value }
+                )
+            } else {
+                candidates.maxByOrNull { it.quality }
+            }
             if (best == null) {
                 Log.d(
                     TAG,
@@ -344,6 +362,7 @@ object ArabicDigitImageReader {
     ): Match {
         var bestDigit = '?'
         var bestScore = 0.0
+        val scoreByDigit = mutableMapOf<Char, Double>()
         val darkGlyphPixels = IntArray(glyph.count { it })
         var writeIndex = 0
         for (index in glyph.indices) {
@@ -355,12 +374,23 @@ object ArabicDigitImageReader {
                 template.pixels,
                 template.darkPixelCount
             )
+            if (score > (scoreByDigit[template.digit] ?: 0.0)) {
+                scoreByDigit[template.digit] = score
+            }
             if (score > bestScore) {
                 bestScore = score
                 bestDigit = template.digit
             }
         }
-        return Match(bestDigit, bestScore)
+        val alternate = scoreByDigit.entries
+            .filter { it.key != bestDigit }
+            .maxByOrNull { it.value }
+        return Match(
+            digit = bestDigit,
+            score = bestScore,
+            alternateDigit = alternate?.key ?: '?',
+            alternateScore = alternate?.value ?: 0.0
+        )
     }
 
     private fun shiftedDiceScore(
@@ -433,9 +463,19 @@ object ArabicDigitImageReader {
         return loaded
     }
 
-    private fun isPlausible(fare: Double, pickup: Double, trip: Double): Boolean {
+    private fun isPlausible(
+        fare: Double,
+        pickup: Double,
+        trip: Double,
+        reservationMode: Boolean
+    ): Boolean {
         val total = pickup + trip
         if (fare !in 20.0..7000.0 || total <= 0.0) return false
+        // Reservation fares can legitimately be much larger than instant
+        // request fares. Their crop is anchored to the dedicated fare row and
+        // confirmed on two frames, so only the explicit 7000 EGP ceiling is
+        // applied here.
+        if (reservationMode) return true
         val rate = fare / total
         return rate in 3.0..45.0 &&
             !(total > 20.0 && rate > 22.0)
@@ -445,5 +485,8 @@ object ArabicDigitImageReader {
         joinToString(" | ") { "[x=${it.left},y=${it.top},w=${it.width},h=${it.height},a=${it.area}]" }
 
     private fun List<Match>.matchLog(): String =
-        joinToString(" | ") { "${it.digit}:${"%.3f".format(it.score)}" }
+        joinToString(" | ") {
+            "${it.digit}:${"%.3f".format(it.score)}" +
+                "(alt=${it.alternateDigit}:${"%.3f".format(it.alternateScore)})"
+        }
 }

@@ -68,6 +68,12 @@ class _DashboardScreenState extends State<DashboardScreen>
   bool _isLoggingOut = false;
   String? _lastRideEventKey;
   DateTime? _lastRideEventAt;
+  Future<void> _rideIngestTail = Future<void>.value();
+  Timer? _dayRefreshTimer;
+  DateTime _dashboardDay = _dayOnly(DateTime.now());
+
+  static DateTime _dayOnly(DateTime value) =>
+      DateTime(value.year, value.month, value.day);
 
   @override
   void initState() {
@@ -82,8 +88,16 @@ class _DashboardScreenState extends State<DashboardScreen>
     _refreshMonitorStatus();
     _refreshAccessibilityStatus();
     _listenToRides();
+    _recoverPendingAcceptedRides();
     _loadEntitlement();
     _loadProfile();
+    _dayRefreshTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      final today = _dayOnly(DateTime.now());
+      if (today != _dashboardDay) {
+        _dashboardDay = today;
+        _loadStats();
+      }
+    });
   }
 
   Future<void> _loadEntitlement() async {
@@ -100,6 +114,15 @@ class _DashboardScreenState extends State<DashboardScreen>
     } catch (_) {
       if (!mounted) return;
       setState(() => _isEntitlementLoading = false);
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            languageController.isArabic
+                ? 'تعذر تحميل حالة الحساب.'
+                : 'Unable to load account status.',
+          ),
+        ),
+      );
     }
   }
 
@@ -209,9 +232,11 @@ class _DashboardScreenState extends State<DashboardScreen>
       setState(() => _isLoggingOut = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(languageController.isArabic
-              ? 'تعذر تسجيل الخروج. حاول مرة أخرى.'
-              : 'Unable to log out. Please try again.'),
+          content: Text(
+            languageController.isArabic
+                ? 'تعذر تسجيل الخروج. حاول مرة أخرى.'
+                : 'Unable to log out. Please try again.',
+          ),
         ),
       );
     }
@@ -220,8 +245,11 @@ class _DashboardScreenState extends State<DashboardScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _dashboardDay = _dayOnly(DateTime.now());
+      _loadStats();
       _refreshMonitorStatus();
       _refreshAccessibilityStatus();
+      _recoverPendingAcceptedRides();
     }
   }
 
@@ -263,7 +291,11 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Future<void> _loadStats() async {
-    final rides = await _history.load();
+    final allRides = await _history.load();
+    final today = _dayOnly(DateTime.now());
+    final rides = allRides.where((ride) {
+      return _dayOnly(ride.createdAt.toLocal()) == today;
+    }).toList();
 
     if (!mounted) return;
 
@@ -287,52 +319,109 @@ class _DashboardScreenState extends State<DashboardScreen>
 
     try {
       _sub = _rideEvents.receiveBroadcastStream().listen(
-        (event) {
+        (event) async {
           try {
             final dynamic decoded = event is String ? jsonDecode(event) : event;
 
             if (decoded is! Map) return;
 
-            final payload = Map<String, dynamic>.from(decoded);
-            if (!DashboardScreen.shouldPersistRideEvent(payload)) {
-              return;
-            }
-
-            final fare = (payload['fare'] as num?)?.toDouble();
-            final pickup = (payload['pickup'] as num?)?.toDouble();
-            final trip = (payload['trip'] as num?)?.toDouble();
-            final rate = (payload['rate'] as num?)?.toDouble();
-            final isGood = payload['isGood'] as bool?;
-            final pickupMinutes = (payload['pickupMinutes'] as num?)?.toInt();
-            final tripMinutes = (payload['tripMinutes'] as num?)?.toInt();
-
-            if (fare == null || pickup == null || trip == null) return;
-
-            final eventKey = '$fare-$pickup-$trip';
-            final now = DateTime.now();
-            if (_lastRideEventKey == eventKey &&
-                _lastRideEventAt != null &&
-                now.difference(_lastRideEventAt!) <
-                    const Duration(seconds: 10)) {
-              return;
-            }
-
-            _lastRideEventKey = eventKey;
-            _lastRideEventAt = now;
-            _saveRide(
-              fare,
-              pickup,
-              trip,
-              detectedRate: rate,
-              detectedIsGood: isGood,
-              pickupMinutes: pickupMinutes,
-              tripMinutes: tripMinutes,
-              isExplicitDecision: payload['isExplicitDecision'] as bool?,
-            );
+            await _queueAcceptedRide(Map<String, dynamic>.from(decoded));
           } catch (_) {}
         },
         onError: (_) {},
         cancelOnError: false,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _recoverPendingAcceptedRides() async {
+    try {
+      final pending = await _monitorChannel
+          .invokeMethod<List<dynamic>>('getPendingAcceptedRides');
+      for (final event in pending ?? const <dynamic>[]) {
+        if (event is Map) {
+          await _queueAcceptedRide(Map<String, dynamic>.from(event));
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _queueAcceptedRide(Map<String, dynamic> payload) {
+    final operation = _rideIngestTail.then(
+      (_) => _persistAcceptedRide(payload),
+    );
+    _rideIngestTail = operation.catchError((_) {});
+    return operation;
+  }
+
+  DateTime? _acceptedAtFromPayload(
+    Map<String, dynamic> payload,
+    String? eventId,
+  ) {
+    final raw = payload['acceptedAt'];
+    if (raw is num && raw.toInt() > 0) {
+      return DateTime.fromMillisecondsSinceEpoch(raw.toInt());
+    }
+    if (raw != null) {
+      final asNumber = int.tryParse(raw.toString());
+      if (asNumber != null && asNumber > 0) {
+        return DateTime.fromMillisecondsSinceEpoch(asNumber);
+      }
+      final parsed = DateTime.tryParse(raw.toString());
+      if (parsed != null) return parsed.toLocal();
+    }
+
+    final eventIdParts = eventId?.split('-');
+    final legacyMillis = eventIdParts == null || eventIdParts.isEmpty
+        ? null
+        : int.tryParse(eventIdParts.first);
+    if (legacyMillis != null && legacyMillis > 0) {
+      return DateTime.fromMillisecondsSinceEpoch(legacyMillis);
+    }
+    return null;
+  }
+
+  Future<void> _persistAcceptedRide(Map<String, dynamic> payload) async {
+    if (!DashboardScreen.shouldPersistRideEvent(payload)) return;
+    final fare = (payload['fare'] as num?)?.toDouble();
+    final pickup = (payload['pickup'] as num?)?.toDouble();
+    final trip = (payload['trip'] as num?)?.toDouble();
+    if (fare == null || pickup == null || trip == null) return;
+
+    final eventId = payload['eventId']?.toString();
+    final eventKey = eventId ?? '$fare-$pickup-$trip';
+    final acceptedAt = _acceptedAtFromPayload(payload, eventId);
+    final now = DateTime.now();
+    if (_lastRideEventKey == eventKey &&
+        _lastRideEventAt != null &&
+        now.difference(_lastRideEventAt!) < const Duration(seconds: 10)) {
+      if (eventId != null) await _ackAcceptedRide(eventId);
+      return;
+    }
+
+    _lastRideEventKey = eventKey;
+    _lastRideEventAt = now;
+    await _saveRide(
+      fare,
+      pickup,
+      trip,
+      detectedRate: (payload['rate'] as num?)?.toDouble(),
+      detectedIsGood: payload['isGood'] as bool?,
+      pickupMinutes: (payload['pickupMinutes'] as num?)?.toInt(),
+      tripMinutes: (payload['tripMinutes'] as num?)?.toInt(),
+      isExplicitDecision: payload['isExplicitDecision'] as bool?,
+      acceptedAt: acceptedAt,
+      sourceEventId: eventId,
+      isReservation: payload['isReservation'] == true,
+    );
+    if (eventId != null) await _ackAcceptedRide(eventId);
+  }
+
+  Future<void> _ackAcceptedRide(String eventId) async {
+    try {
+      await _monitorChannel.invokeMethod<void>(
+        'ackAcceptedRide',
+        <String, dynamic>{'eventId': eventId},
       );
     } catch (_) {}
   }
@@ -472,6 +561,9 @@ class _DashboardScreenState extends State<DashboardScreen>
     int? pickupMinutes,
     int? tripMinutes,
     bool? isExplicitDecision,
+    DateTime? acceptedAt,
+    String? sourceEventId,
+    bool isReservation = false,
   }) async {
     final total = pickup + trip;
 
@@ -487,7 +579,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       tripKm: trip,
       rate: rate,
       isGood: detectedIsGood ?? (rate >= 8.0 && pickup <= 5.0),
-      createdAt: DateTime.now(),
+      createdAt: acceptedAt ?? DateTime.now(),
       pickupMinutes: pickupMinutes,
       tripMinutes: tripMinutes,
       fuelPricePerLiter:
@@ -499,11 +591,21 @@ class _DashboardScreenState extends State<DashboardScreen>
           ? analyzerSettings.maintenanceCostPerKm
           : null,
       isExplicitDecision: isExplicitDecision,
+      sourceEventId: sourceEventId,
+      isReservation: isReservation,
     );
 
-    await _history.add(ride);
+    final added = await _history.addIfAbsent(ride);
+    if (!added) return;
 
     if (!mounted) return;
+
+    // The history keeps the ride under its real acceptance day, but the home
+    // screen is deliberately a live summary of the current local day only.
+    if (_dayOnly(ride.createdAt.toLocal()) != _dayOnly(DateTime.now())) {
+      await _loadStats();
+      return;
+    }
 
     setState(() {
       _lastRide = ride;
@@ -521,6 +623,7 @@ class _DashboardScreenState extends State<DashboardScreen>
     WidgetsBinding.instance.removeObserver(this);
     languageController.removeListener(_onLanguageChanged);
     _sub?.cancel();
+    _dayRefreshTimer?.cancel();
     _observationWheelController.dispose();
     super.dispose();
   }

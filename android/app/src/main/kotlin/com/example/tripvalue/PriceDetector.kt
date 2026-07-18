@@ -150,7 +150,7 @@ object PriceDetector {
             .replace("٣", "3").replace("٤", "4").replace("٥", "5")
             .replace("٦", "6").replace("٧", "7").replace("٨", "8")
             .replace("٩", "9")
-            .replace("٫", ".").replace("،", ".").replace(",", ".")
+            .replace("٬", "").replace("٫", ".").replace("،", ".").replace(",", ".")
             .replace("O", "0").replace("o", "0").replace("D", "0")
             .replace("I", "1").replace("l", "1").replace("L", "1")
             .replace("S", "5").replace("s", "5")

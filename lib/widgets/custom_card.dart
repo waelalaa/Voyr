@@ -36,18 +36,15 @@ class CustomCard extends StatelessWidget {
                 Text(
                   title,
                   style: const TextStyle(
-                    fontSize: 14, 
-                    color: Colors.grey, 
-                    fontWeight: FontWeight.w500
-                  ),
+                      fontSize: 14,
+                      color: Colors.grey,
+                      fontWeight: FontWeight.w500),
                 ),
                 const SizedBox(height: 4),
                 Text(
                   value,
                   style: const TextStyle(
-                    fontSize: 22, 
-                    fontWeight: FontWeight.bold
-                  ),
+                      fontSize: 22, fontWeight: FontWeight.bold),
                 ),
               ],
             ),

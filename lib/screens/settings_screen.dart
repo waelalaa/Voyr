@@ -78,8 +78,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final normalized = rawValue.trim().replaceAll(',', '.');
     final value = normalized.isEmpty ? 0.0 : double.tryParse(normalized);
     if (value == null || value < 0) return;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble(key, value);
+    await AnalyzerSettings.saveValue(key, value);
   }
 
   Future<void> _changeMinRate(double change) async {

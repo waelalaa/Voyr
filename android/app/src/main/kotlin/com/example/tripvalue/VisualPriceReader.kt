@@ -94,6 +94,7 @@ object VisualPriceReader {
             .replace("•", "")
             .replace("·", "")
             .replace(",", ".")
+            .replace("٬", "")
             .replace("٫", ".")
             .replace("،", ".")
 
@@ -124,7 +125,7 @@ object VisualPriceReader {
             .replace("٣", "3").replace("٤", "4").replace("٥", "5")
             .replace("٦", "6").replace("٧", "7").replace("٨", "8")
             .replace("٩", "9")
-            .replace("٫", ".").replace("،", ".").replace(",", ".")
+            .replace("٬", "").replace("٫", ".").replace("،", ".").replace(",", ".")
             .replace("O", "0").replace("o", "0").replace("D", "0")
             .replace("I", "1").replace("l", "1").replace("L", "1").replace("|", "1")
             .replace("S", "5").replace("s", "5")
@@ -141,7 +142,7 @@ object VisualPriceReader {
         if (total <= 0.0) return false
         val rate = value / total
 
-        if (value !in 20.0..1500.0) return false
+        if (value !in 20.0..7000.0) return false
         if (rate < 3.0 || rate > 45.0) return false
         if (total > 20.0 && rate > 22.0) return false
         if (total > 40.0 && rate > 12.5) return false

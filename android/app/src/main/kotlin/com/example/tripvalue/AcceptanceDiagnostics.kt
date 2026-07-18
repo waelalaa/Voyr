@@ -8,7 +8,11 @@ import java.util.Locale
 object AcceptanceDiagnostics {
     private const val PREFERENCES_NAME = "TripValueAcceptanceDiagnostics"
     private const val ENTRIES_KEY = "entries"
-    private const val MAX_ENTRIES = 100
+    // Keep enough history to cover a full working day. The old 100-entry
+    // limit could be exhausted in under a minute by repeated accessibility
+    // snapshots, which erased the accept/reject evidence we actually need.
+    private const val MAX_ENTRIES = 500
+    private const val NOISY_DEDUP_WINDOW = 50
     private val lock = Any()
 
     fun append(context: Context, event: String, details: String) {
@@ -28,10 +32,23 @@ object AcceptanceDiagnostics {
                 .lineSequence()
                 .filter { it.isNotBlank() }
                 .toList()
-                .takeLast(MAX_ENTRIES - 1)
                 .toMutableList()
+
+            // The same visible Uber card can emit many accessibility events.
+            // Record its parsed values once in the recent window, while never
+            // deduplicating decision events such as RIDE_SENT or REJECT_MATCHED.
+            if (
+                event == "ACCESSIBILITY_OFFER_CACHED" &&
+                entries.takeLast(NOISY_DEDUP_WINDOW).any {
+                    it.endsWith("| $event | $safeDetails")
+                }
+            ) {
+                return
+            }
+
             entries.add(line)
-            preferences.edit().putString(ENTRIES_KEY, entries.joinToString("\n")).apply()
+            val retained = entries.takeLast(MAX_ENTRIES)
+            preferences.edit().putString(ENTRIES_KEY, retained.joinToString("\n")).apply()
         }
     }
 
