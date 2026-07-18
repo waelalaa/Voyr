@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">TripValue</string>
+    <string name="accessibility_service_description">TripValue reads Uber ride offers on your screen to calculate trip value automatically.</string>
+</resources>
