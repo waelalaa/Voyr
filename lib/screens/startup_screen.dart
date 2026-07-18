@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 import 'dashboard_screen.dart';
 
 class StartupScreen extends StatefulWidget {
-  const StartupScreen({super.key});
+  const StartupScreen({this.onComplete, super.key});
+
+  final VoidCallback? onComplete;
 
   @override
   State<StartupScreen> createState() => _StartupScreenState();
@@ -37,6 +39,10 @@ class _StartupScreenState extends State<StartupScreen>
 
   void _openDashboard() {
     if (!mounted) return;
+    if (widget.onComplete != null) {
+      widget.onComplete!();
+      return;
+    }
     Navigator.of(context).pushReplacement(
       PageRouteBuilder<void>(
         transitionDuration: const Duration(milliseconds: 260),

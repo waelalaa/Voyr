@@ -86,8 +86,8 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 801));
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 2350));
+    await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('TEST LOGIN'), findsOneWidget);
   });

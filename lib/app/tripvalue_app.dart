@@ -4,11 +4,40 @@ import '../core/language_controller.dart';
 import '../screens/diagnostics_screen.dart';
 import '../screens/history_screen.dart';
 import '../screens/settings_screen.dart';
-
 import '../screens/splash_screen.dart';
+import '../screens/subscription_guard_screen.dart';
+import '../screens/auth/forgot_password_screen.dart';
+import '../screens/auth/login_screen.dart';
+import '../screens/auth/register_screen.dart';
+import '../screens/auth/reset_password_screen.dart';
+import '../services/deep_link_service.dart';
 
-class TripValueApp extends StatelessWidget {
+final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
+
+class TripValueApp extends StatefulWidget {
   const TripValueApp({super.key});
+
+  @override
+  State<TripValueApp> createState() => _TripValueAppState();
+}
+
+class _TripValueAppState extends State<TripValueApp> {
+  late final DeepLinkService _deepLinkService;
+
+  @override
+  void initState() {
+    super.initState();
+    _deepLinkService = DeepLinkService(rootNavigatorKey);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _deepLinkService.initialize();
+    });
+  }
+
+  @override
+  void dispose() {
+    _deepLinkService.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -16,6 +45,7 @@ class TripValueApp extends StatelessWidget {
     return AnimatedBuilder(
       animation: languageController,
       builder: (context, _) => MaterialApp(
+        navigatorKey: rootNavigatorKey,
         title: 'TripValue',
         debugShowCheckedModeBanner: false,
         locale: languageController.locale,
@@ -50,6 +80,11 @@ class TripValueApp extends StatelessWidget {
           '/history': (_) => const HistoryScreen(),
           '/settings': (_) => const SettingsScreen(),
           '/diagnostics': (_) => const DiagnosticsScreen(),
+          '/login': (_) => const LoginScreen(),
+          '/register': (_) => const RegisterScreen(),
+          '/forgot-password': (_) => const ForgotPasswordScreen(),
+          '/reset-password': (_) => const ResetPasswordScreen(),
+          '/subscription-guard': (_) => const SubscriptionGuardScreen(),
         },
       ),
     );

@@ -1,0 +1,166 @@
+import 'package:flutter/material.dart';
+
+import '../core/language_controller.dart';
+import '../models/user_entitlement.dart';
+
+class SubscriptionRequiredDialog extends StatefulWidget {
+  const SubscriptionRequiredDialog({
+    required this.entitlement,
+    required this.onCancel,
+    required this.onSubscribe,
+    this.onEnterActivationCode,
+    super.key,
+  });
+
+  final UserEntitlement entitlement;
+  final Future<void> Function() onCancel;
+  final Future<void> Function() onSubscribe;
+  final Future<void> Function()? onEnterActivationCode;
+
+  @override
+  State<SubscriptionRequiredDialog> createState() =>
+      _SubscriptionRequiredDialogState();
+}
+
+class _SubscriptionRequiredDialogState
+    extends State<SubscriptionRequiredDialog> {
+  bool _cancelBusy = false;
+  bool _subscribeBusy = false;
+
+  bool get _ar => languageController.isArabic;
+
+  String get _message {
+    switch (widget.entitlement.status.toLowerCase()) {
+      case 'expired':
+        return _ar
+            ? 'Ø§Ù†ØªÙ‡Ù‰ Ø§Ø´ØªØ±Ø§ÙƒÙƒ. ÙŠØ¬Ø¨ ÙˆØ¬ÙˆØ¯ Ø§Ø´ØªØ±Ø§Ùƒ ÙØ¹Ø§Ù„ Ù„Ù…ØªØ§Ø¨Ø¹Ø© Ø§Ø³ØªØ®Ø¯Ø§Ù… TripValue.'
+            : 'Your subscription has expired. An active subscription is required to continue using TripValue.';
+      case 'suspended':
+        return _ar
+            ? 'Ø­Ø³Ø§Ø¨Ùƒ Ù…ÙˆÙ‚ÙˆÙ Ø­Ø§Ù„ÙŠÙ‹Ø§. ÙŠØ±Ø¬Ù‰ Ø§Ù„ØªÙˆØ§ØµÙ„ Ù…Ø¹ Ø§Ù„Ø¯Ø¹Ù….'
+            : 'Your account is currently suspended. Please contact support.';
+      case 'revoked':
+        return _ar
+            ? 'ØªÙ… Ø¥Ù„ØºØ§Ø¡ ØµÙ„Ø§Ø­ÙŠØ© Ù‡Ø°Ø§ Ø§Ù„Ø­Ø³Ø§Ø¨. ÙŠØ±Ø¬Ù‰ Ø§Ù„ØªÙˆØ§ØµÙ„ Ù…Ø¹ Ø§Ù„Ø¯Ø¹Ù….'
+            : 'Access to this account has been revoked. Please contact support.';
+      default:
+        return _ar
+            ? 'ÙŠØ¬Ø¨ ÙˆØ¬ÙˆØ¯ Ø§Ø´ØªØ±Ø§Ùƒ ÙØ¹Ø§Ù„ Ù„Ù…ØªØ§Ø¨Ø¹Ø© Ø§Ø³ØªØ®Ø¯Ø§Ù… TripValue.'
+            : 'An active subscription is required to continue using TripValue.';
+    }
+  }
+
+  Future<void> _cancel() async {
+    if (_cancelBusy || _subscribeBusy) return;
+    setState(() => _cancelBusy = true);
+    try {
+      await widget.onCancel();
+    } finally {
+      if (mounted) setState(() => _cancelBusy = false);
+    }
+  }
+
+  Future<void> _subscribe() async {
+    if (_cancelBusy || _subscribeBusy) return;
+    setState(() => _subscribeBusy = true);
+    try {
+      await widget.onSubscribe();
+    } finally {
+      if (mounted) setState(() => _subscribeBusy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final entitlement = widget.entitlement;
+    final scheme = Theme.of(context).colorScheme;
+    final plan =
+        _ar ? entitlement.displayPlanNameAr : entitlement.displayPlanNameEn;
+    final expiry = entitlement.expiresAt?.toLocal();
+    return PopScope(
+      canPop: false,
+      child: SafeArea(
+        child: AlertDialog(
+          icon: Icon(Icons.lock_rounded, color: scheme.primary, size: 36),
+          title: Text(
+              _ar ? 'Ø§Ù„Ø§Ø´ØªØ±Ø§Ùƒ Ù…Ø·Ù„ÙˆØ¨' : 'Subscription Required'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(_message),
+                  const SizedBox(height: 18),
+                  _Detail(label: _ar ? 'Ø§Ù„Ø®Ø·Ø©' : 'Plan', value: plan),
+                  _Detail(
+                    label: _ar ? 'Ø§Ù„Ø­Ø§Ù„Ø©' : 'Status',
+                    value: entitlement.status,
+                  ),
+                  if (!entitlement.isLifetime && expiry != null)
+                    _Detail(
+                      label: _ar ? 'ØªØ§Ø±ÙŠØ® Ø§Ù„Ø§Ù†ØªÙ‡Ø§Ø¡' : 'Expires',
+                      value:
+                          '${expiry.day.toString().padLeft(2, '0')}/${expiry.month.toString().padLeft(2, '0')}/${expiry.year}',
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: _cancelBusy || _subscribeBusy ? null : _cancel,
+              child: _cancelBusy
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text(_ar ? 'Ø¥Ù„ØºØ§Ø¡' : 'Cancel'),
+            ),
+            if (widget.onEnterActivationCode != null)
+              TextButton(
+                onPressed: _cancelBusy || _subscribeBusy
+                    ? null
+                    : widget.onEnterActivationCode,
+                child: Text(
+                  _ar
+                      ? 'Ø¥Ø¯Ø®Ø§Ù„ ÙƒÙˆØ¯ Ø§Ù„ØªÙØ¹ÙŠÙ„'
+                      : 'Enter Activation Code',
+                ),
+              ),
+            FilledButton(
+              onPressed: _cancelBusy || _subscribeBusy ? null : _subscribe,
+              child: _subscribeBusy
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text(_ar ? 'Ø§Ù„Ø§Ø´ØªØ±Ø§Ùƒ' : 'Subscribe'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Detail extends StatelessWidget {
+  const _Detail({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('$label: ',
+                style: const TextStyle(fontWeight: FontWeight.w800)),
+            Expanded(child: Text(value)),
+          ],
+        ),
+      );
+}

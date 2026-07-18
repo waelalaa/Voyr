@@ -4,13 +4,21 @@ import 'dart:convert';
 import 'package:android_intent_plus/android_intent.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../core/language_controller.dart';
 import '../models/analyzer_settings.dart';
 import '../models/ride.dart';
+import '../models/user_entitlement.dart';
+import '../models/user_profile.dart';
+import '../services/auth_service.dart';
+import '../services/entitlement_service.dart';
+import '../services/profile_service.dart';
 import '../storage/ride_history_store.dart';
+import '../widgets/account_drawer.dart';
 import '../widgets/stat_tile.dart';
 import '../widgets/tv_card.dart';
+import 'auth/login_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -52,6 +60,12 @@ class _DashboardScreenState extends State<DashboardScreen>
   bool _monitoring = false;
   bool _monitorBusy = false;
   bool _accessibilityEnabled = false;
+  UserEntitlement? _userEntitlement;
+  bool _isEntitlementLoading = true;
+  UserProfile? _userProfile;
+  bool _isProfileLoading = true;
+  bool _isAvatarUploading = false;
+  bool _isLoggingOut = false;
   String? _lastRideEventKey;
   DateTime? _lastRideEventAt;
 
@@ -68,6 +82,139 @@ class _DashboardScreenState extends State<DashboardScreen>
     _refreshMonitorStatus();
     _refreshAccessibilityStatus();
     _listenToRides();
+    _loadEntitlement();
+    _loadProfile();
+  }
+
+  Future<void> _loadEntitlement() async {
+    if (!_isEntitlementLoading && mounted) {
+      setState(() => _isEntitlementLoading = true);
+    }
+    try {
+      final entitlement = await EntitlementService.getMyAccessStatus();
+      if (!mounted) return;
+      setState(() {
+        _userEntitlement = entitlement;
+        _isEntitlementLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isEntitlementLoading = false);
+    }
+  }
+
+  Future<void> _loadProfile() async {
+    if (mounted) setState(() => _isProfileLoading = true);
+    try {
+      final profile = await ProfileService.getMyProfile();
+      if (!mounted) return;
+      setState(() {
+        _userProfile = profile;
+        _isProfileLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _userProfile = ProfileService.cachedProfile;
+        _isProfileLoading = false;
+      });
+    }
+  }
+
+  Future<void> _refreshAccountData() async {
+    ProfileService.clearCache();
+    await Future.wait([_loadProfile(), _loadEntitlement()]);
+  }
+
+  Future<ImageSource?> _chooseAvatarSource() {
+    final ar = languageController.isArabic;
+    return showModalBottomSheet<ImageSource>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Wrap(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_rounded),
+              title: Text(ar ? 'اختيار من المعرض' : 'Choose from gallery'),
+              onTap: () => Navigator.pop(context, ImageSource.gallery),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_rounded),
+              title: Text(ar ? 'التقاط صورة' : 'Take a photo'),
+              onTap: () => Navigator.pop(context, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.close_rounded),
+              title: Text(ar ? 'إلغاء' : 'Cancel'),
+              onTap: () => Navigator.pop(context),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickAndUploadAvatar() async {
+    if (_isAvatarUploading || _isProfileLoading) return;
+    final source = await _chooseAvatarSource();
+    if (source == null || !mounted) return;
+    final selected = await ImagePicker().pickImage(
+      source: source,
+      imageQuality: 82,
+      maxWidth: 1024,
+      maxHeight: 1024,
+    );
+    if (selected == null || !mounted) return;
+    setState(() => _isAvatarUploading = true);
+    try {
+      final profile = await ProfileService.uploadMyAvatar(image: selected);
+      if (!mounted) return;
+      setState(() => _userProfile = profile);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(languageController.isArabic
+              ? 'تم تحديث صورة الحساب.'
+              : 'Profile picture updated.'),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(languageController.isArabic
+              ? 'تعذر تحديث صورة الحساب.'
+              : 'Unable to update profile picture.'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isAvatarUploading = false);
+    }
+  }
+
+  Future<void> _logout() async {
+    if (_isLoggingOut) return;
+    setState(() => _isLoggingOut = true);
+    try {
+      await AuthService.signOut();
+      EntitlementService.clearCache();
+      ProfileService.clearCache();
+      if (!mounted) return;
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute<void>(builder: (_) => const LoginScreen()),
+        (_) => false,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isLoggingOut = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(languageController.isArabic
+              ? 'تعذر تسجيل الخروج. حاول مرة أخرى.'
+              : 'Unable to log out. Please try again.'),
+        ),
+      );
+    }
   }
 
   @override
@@ -384,6 +531,16 @@ class _DashboardScreenState extends State<DashboardScreen>
     final ar = languageController.isArabic;
 
     return Scaffold(
+      drawer: AccountDrawer(
+        profile: _userProfile,
+        isProfileLoading: _isProfileLoading,
+        isAvatarUploading: _isAvatarUploading,
+        onPickAvatar: _pickAndUploadAvatar,
+        entitlement: _userEntitlement,
+        isLoading: _isEntitlementLoading,
+        onRefresh: _refreshAccountData,
+        onLogout: _logout,
+      ),
       appBar: AppBar(
         title: const Text(
           'TripValue',

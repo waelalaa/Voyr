@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/supabase/supabase_initializer.dart';
@@ -7,9 +8,11 @@ class AuthService {
 
   static SupabaseClient get _client => SupabaseInitializer.client;
 
-  static User? get currentUser => _client.auth.currentUser;
+  static User? get currentUser =>
+      SupabaseInitializer.isInitialized ? _client.auth.currentUser : null;
 
-  static Session? get currentSession => _client.auth.currentSession;
+  static Session? get currentSession =>
+      SupabaseInitializer.isInitialized ? _client.auth.currentSession : null;
 
   static bool get isLoggedIn => currentSession != null;
 
@@ -65,7 +68,8 @@ class AuthService {
       password: password,
       data: {
         'full_name': normalizedFullName,
-        'phone': normalizedPhone,
+        if (normalizedPhone != null && normalizedPhone.isNotEmpty)
+          'phone': normalizedPhone,
         'preferred_language': 'ar',
       },
       emailRedirectTo: 'com.tripvalue.app://login-callback',
@@ -103,5 +107,35 @@ class AuthService {
 
   static Future<void> signOut() async {
     await _client.auth.signOut();
+  }
+
+  static String friendlyError(Object error) {
+    if (kDebugMode) debugPrint('Authentication error: $error');
+    final message = error is AuthException
+        ? error.message.toLowerCase()
+        : error.toString().toLowerCase();
+    if (message.contains('invalid login credentials')) {
+      return 'Invalid email or password.';
+    }
+    if (message.contains('already registered') ||
+        message.contains('user already exists')) {
+      return 'An account already exists with this email.';
+    }
+    if (message.contains('password') &&
+        (message.contains('weak') || message.contains('least'))) {
+      return 'Please choose a stronger password.';
+    }
+    if (message.contains('email not confirmed')) {
+      return 'Please confirm your email before logging in.';
+    }
+    if (message.contains('rate limit') || message.contains('too many')) {
+      return 'Too many attempts. Please wait and try again.';
+    }
+    if (message.contains('socket') ||
+        message.contains('network') ||
+        message.contains('connection')) {
+      return 'Unable to connect. Please check your internet connection.';
+    }
+    return 'Something went wrong. Please try again.';
   }
 }
