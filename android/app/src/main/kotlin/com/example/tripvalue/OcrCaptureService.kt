@@ -27,6 +27,13 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import com.example.tripvalue.detection.AccessibilityParser
+import com.example.tripvalue.detection.DeviceProfile
+import com.example.tripvalue.detection.RideDetectionCoordinator
+import com.example.tripvalue.device.ProfileManager
+import com.example.tripvalue.performance.CPUOptimizer
+import com.example.tripvalue.performance.PerformanceManager
+import com.example.tripvalue.performance.RuntimeMonitor
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -195,6 +202,32 @@ class OcrCaptureService : Service() {
             }
         }
 
+        fun onNewAccessibilityOffer() {
+            val service = activeInstance ?: return
+            service.mainHandler.postAtFrontOfQueue {
+                // New offer already started a RideSession and wrote PendingRide.
+                // Only reset OCR presentation gates — do not finish/clear session.
+                service.suppressOverlayUntilMs = 0L
+                service.suppressedFare = Double.NaN
+                service.suppressedPickup = Double.NaN
+                service.suppressedTrip = Double.NaN
+                service.clearOfferPresentationGate("new_accessibility_offer")
+                service.rideDetectionCoordinator.invalidateCardCache("new_accessibility_offer")
+                Log.d("TripValueOCR", "OFFER_PRESENTATION_GATE_CLEARED_NEW_OFFER")
+                Log.d("TripValueOCR", "OVERLAY_SUPPRESSION_CLEARED_NEW_ACCESSIBILITY_OFFER")
+                Log.i(
+                    "TripValueOCR",
+                    "New Ride Detected session=${RideSessionManager.currentSessionId()}"
+                )
+
+                if (service.isCompactScreen()) {
+                    service.showCompactPendingOfferFromStore("accessibility_offer")
+                } else {
+                    service.handler.post { service.captureAndAnalyze() }
+                }
+            }
+        }
+
         fun onReservationCardOpened() {
             val service = activeInstance ?: return
             service.mainHandler.post {
@@ -206,8 +239,7 @@ class OcrCaptureService : Service() {
                 // Uber's booking list. Do not make that navigation wait for
                 // the normal duplicate-offer timeout. This only resets the
                 // presentation gate; it does not create or save a ride.
-                service.lastKey = ""
-                service.lastSentAt = 0L
+                service.clearOfferPresentationGate("reservation_reopen")
                 service.suppressOverlayUntilMs = 0L
                 service.suppressedFare = Double.NaN
                 service.suppressedPickup = Double.NaN
@@ -223,8 +255,7 @@ class OcrCaptureService : Service() {
             val service = activeInstance ?: return
             if (fare !in 10.0..7_000.0 || trip !in 0.1..500.0) return
             service.handler.post {
-                service.lastKey = ""
-                service.lastSentAt = 0L
+                service.clearOfferPresentationGate("reservation_accessibility")
                 service.suppressOverlayUntilMs = 0L
                 service.suppressedFare = Double.NaN
                 service.suppressedPickup = Double.NaN
@@ -256,7 +287,7 @@ class OcrCaptureService : Service() {
             // Uber builds one reservation screen. One wake-up is enough; the
             // regular capture loop owns subsequent frames.
             if (service.overlayView != null || service.overlayCloseView != null) return
-            if (service.isProcessing || now - service.lastFastScanBurstAtMs < 750L) return
+            if (service.isProcessing || now - service.lastFastScanBurstAtMs < 250L) return
             service.lastFastScanBurstAtMs = now
             service.consecutiveNoCardFrames = 0
             service.handler.post { service.captureAndAnalyze() }
@@ -300,6 +331,8 @@ class OcrCaptureService : Service() {
     private var lastOverlayPickup = Double.NaN
     @Volatile
     private var lastOverlayTrip = Double.NaN
+    @Volatile
+    private var lockedOverlayFareTrust = FareTrust.TEXT
     private var unconfirmedRide: ParsedRide? = null
     private var unconfirmedRideAtMs = 0L
     private var currentFrameCashPayment = false
@@ -351,18 +384,33 @@ class OcrCaptureService : Service() {
     private var overlayDismissedAtMs = 0L
     private var overlayMissingCardFrames = 0
     @Volatile
+    private var overlayDismissQueued = false
+    @Volatile
+    private var overlayActionInProgress = false
+    @Volatile
     private var serviceDestroyed = false
 
-    private val overlayMinVisibleMs = 7_000L
+    private val overlayShowAnimationMs = 70L
+    private val overlayHideAnimationMs = 80L
+    private val overlayActionHideMs = 0L
     private val overlayAutoHideMs = 7_000L
+    private val reservationOverlayAutoHideMs = 8_000L
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private lateinit var rideDetectionCoordinator: RideDetectionCoordinator
 
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        ProfileManager.initialize(this)
+        PerformanceManager.initialize(this)
+        rideDetectionCoordinator = RideDetectionCoordinator(this)
+        RideSessionManager.registerOcrClearHook { resetOcrRideSessionState() }
         handlerThread.start()
         handler = Handler(handlerThread.looper)
+        // Load the generic digit classifier before the first Uber card. The
+        // first real offer must not pay the asset decoding/warm-up cost.
+        handler.post { ArabicDigitImageReader.preload(this) }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -457,14 +505,18 @@ class OcrCaptureService : Service() {
         handler.postDelayed(object : Runnable {
             override fun run() {
                 captureAndAnalyze()
+                val perfSettings = PerformanceManager.getOptimizerSettings()
+                val idleMs = perfSettings?.idleScanIntervalMs ?: 120L
+                val overlayMs = perfSettings?.overlayScanIntervalMs ?: 100L
+                val noCardMs = perfSettings?.noCardScanIntervalMs ?: 220L
                 handler.postDelayed(
                     this,
                     when {
                         // A reservation details page is static. Watching it
                         // with full-screen ML Kit every ~120 ms needlessly
                         // competes with Uber's map while the banner is open.
-                        isDecisionOverlayVisible() && currentOverlayIsReservation -> 650L
-                        isDecisionOverlayVisible() -> 120L
+                        isDecisionOverlayVisible() && currentOverlayIsReservation -> 180L
+                        isDecisionOverlayVisible() -> overlayMs
                         // Full-screen ML Kit competes with Uber's live map for
                         // memory bandwidth/GPU resources on low-end phones.
                         // Accessibility wakes us immediately for visible
@@ -473,8 +525,8 @@ class OcrCaptureService : Service() {
                         // Accessibility event. Keep the fallback responsive
                         // enough to catch those short-lived offers without
                         // returning to the old continuous 120 ms scan.
-                        consecutiveNoCardFrames >= 4 -> 550L
-                        else -> 220L
+                        consecutiveNoCardFrames >= 4 -> noCardMs
+                        else -> idleMs
                     }
                 )
             }
@@ -519,10 +571,30 @@ class OcrCaptureService : Service() {
                 return
             }
 
+            val ocrFrameStartedAt = SystemClock.elapsedRealtime()
             recognizer.process(InputImage.fromBitmap(bitmap, 0))
                 .addOnSuccessListener(ocrCallbackExecutor) { fullResult ->
+                    RuntimeMonitor.recordOcrFrameDuration(
+                        SystemClock.elapsedRealtime() - ocrFrameStartedAt
+                    )
                     val fullText = normalizeText(fullResult.text)
                     val reservationVisible = looksLikeReservationRequest(fullText)
+                    val compactScreen = isCompactScreen(bitmap.height)
+                    // Compact phones: OCR often misses Arabic card anchors while
+                    // accessibility already cached the offer. Never treat a stale
+                    // PendingRideStore entry alone as "ready" — that blocked
+                    // card_gone and re-fed Ride #N-1 on the next request.
+                    val accessibilityOfferReady = compactScreen &&
+                        (
+                            MyAccessibilityService.getFreshAccessibilityOffer() != null ||
+                                (
+                                    RideSessionManager.isActive() &&
+                                        PendingRideStore.hasFresh() &&
+                                        AccessibilityParser.parse(
+                                            MyAccessibilityService.getLatestOfferScreenText()
+                                        ) != null
+                                    )
+                            )
                     if (reservationVisible) {
                         reservationMissingFrames = 0
                     } else {
@@ -539,7 +611,8 @@ class OcrCaptureService : Service() {
                     val frameLooksLikeCard =
                         looksLikeRideRequest(fullText) ||
                             reservationVisible ||
-                            looksLikeEnglishOfferForVisibility(fullText)
+                            looksLikeEnglishOfferForVisibility(fullText) ||
+                            accessibilityOfferReady
                     if (frameLooksLikeCard) consecutiveNoCardFrames = 0
                     if (
                         frameLooksLikeCard
@@ -589,42 +662,10 @@ class OcrCaptureService : Service() {
                     Log.d("TripValueOCR", fullText)
 
                     if (overlayView != null || overlayCloseView != null) {
-                        val withoutOwnBanner = stripOwnOverlayLines(fullText)
-                        if (!looksLikeRideRequest(withoutOwnBanner) &&
-                            !looksLikeReservationRequest(withoutOwnBanner) &&
-                            !looksLikeEnglishOfferForVisibility(withoutOwnBanner)) {
-                            overlayMissingCardFrames += 1
-                            Log.d(
-                                "TripValueOCR",
-                                "OVERLAY_OCR_CARD_MISSING_FRAME=$overlayMissingCardFrames"
-                            )
-                            // A parsed banner is only shown after a positively
-                            // identified Uber card. Once the next clean frame
-                            // no longer contains that card, dismiss immediately
-                            // instead of holding the banner for another OCR pass.
-                            // Acceptance is still confirmed separately by the
-                            // accessibility destination-screen checks.
-                            val requiredMissingFrames = when {
-                                // Reservation details are partly covered by
-                                // our top banner, so OCR can miss their header
-                                // even while the booking is still open. Uber
-                                // button events dismiss immediately; this
-                                // threshold only prevents a false OCR close.
-                                currentOverlayIsReservation -> 20
-                                currentOverlayIsEnglishOffer -> 2
-                                else -> 2
-                            }
-                            if (overlayMissingCardFrames >= requiredMissingFrames) {
-                                MyAccessibilityService.onOfferCardGoneConfirmedByOcr()
-                                mainHandler.post {
-                                    suppressAndDismissOverlay("ocr_offer_card_disappeared")
-                                }
-                                Log.d("TripValueOCR", "OVERLAY_OCR_HIDE_CARD_GONE")
-                            }
-                        } else {
-                            overlayMissingCardFrames = 0
-                            Log.d("TripValueOCR", "OVERLAY_OCR_CARD_STILL_VISIBLE")
-                        }
+                        // Full-screen OCR callbacks can finish after the overlay
+                        // is already visible. Card-gone dismissal is owned by
+                        // processOverlayVisibilityFrame so a stale parse pass
+                        // cannot hide a freshly confirmed offer.
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
@@ -726,12 +767,47 @@ class OcrCaptureService : Service() {
                         return@addOnSuccessListener
                     }
 
-                    if (!looksLikeRideRequest(fullText)) {
-                        Log.d("TripValueOCR", "FAST_NOT_REQUEST_CARD")
-                        consecutiveNoCardFrames = (consecutiveNoCardFrames + 1).coerceAtMost(20)
-                        isProcessing = false
-                        bitmap.recycle()
-                        return@addOnSuccessListener
+                    if (accessibilityOfferReady && !looksLikeRideRequest(fullText)) {
+                        Log.d("TripValueOCR", "COMPACT_ACCESSIBILITY_BYPASS")
+                    }
+
+                    if (!looksLikeRideRequest(fullText) && !accessibilityOfferReady) {
+                        if (compactScreen) {
+                            // Compact phones: OCR anchors are often garbled on A04s.
+                            // Keep parsing fallbacks alive instead of exiting early.
+                            Log.d("TripValueOCR", "COMPACT_OCR_FALLBACK_NO_CARD_ANCHORS")
+                            // Only clear the presentation gate once the overlay is
+                            // already gone. Garbled OCR on a visible card must not
+                            // reopen the same physical offer.
+                            if (
+                                overlayView == null &&
+                                overlayCloseView == null
+                            ) {
+                                consecutiveNoCardFrames =
+                                    (consecutiveNoCardFrames + 1).coerceAtMost(20)
+                                if (consecutiveNoCardFrames == 2 &&
+                                    (lastKey.isNotEmpty() || RideSessionManager.isActive())
+                                ) {
+                                    Log.d(
+                                        "TripValueOCR",
+                                        "OFFER_PRESENTATION_GATE_CLEARED_CARD_GONE key=$lastKey"
+                                    )
+                                    finishCurrentRideSession("card_gone")
+                                }
+                            }
+                        } else {
+                            Log.d("TripValueOCR", "FAST_NOT_REQUEST_CARD")
+                            consecutiveNoCardFrames = (consecutiveNoCardFrames + 1).coerceAtMost(20)
+                            if (consecutiveNoCardFrames == 2 &&
+                                (lastKey.isNotEmpty() || RideSessionManager.isActive())
+                            ) {
+                                Log.d("TripValueOCR", "OFFER_PRESENTATION_GATE_CLEARED_CARD_GONE key=$lastKey")
+                                finishCurrentRideSession("card_gone")
+                            }
+                            isProcessing = false
+                            bitmap.recycle()
+                            return@addOnSuccessListener
+                        }
                     }
 
                     // Distances are already reliable from the full OCR.
@@ -748,138 +824,65 @@ class OcrCaptureService : Service() {
                             "SKIP_SPATIAL_TEXT_FARE_USE_IMAGE fare=${parsedTextCard.fare}"
                         )
                     }
-                    parsedTextCard
-                        ?.takeUnless { it.source == "spatial_fare_near_uber_card" }
-                        ?.let { ride ->
+                    tryAccessibilityArabicOffer()?.let { accessibilityRide ->
                         Log.d(
                             "TripValueOCR",
-                            "FAST_PARSED_RIDE_CARD fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip} source=${ride.source}"
+                            "FAST_ACCESSIBILITY_OFFER fare=${accessibilityRide.fare} " +
+                                "pickup=${accessibilityRide.pickup} trip=${accessibilityRide.trip}"
                         )
-
-                        showParsedRideAfterCleanCapture(
-                            ParsedRide(
-                                fare = ride.fare,
-                                pickup = ride.pickup,
-                                trip = ride.trip
-                            )
-                        )
-
+                        showParsedRideAfterCleanCapture(accessibilityRide)
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
 
-                    val distances = extractDistances(cleanFullText)
+                    parsedTextCard
+                        ?.takeUnless { it.source == "spatial_fare_near_uber_card" }
+                        ?.let { ride ->
+                            Log.d(
+                                "TripValueOCR",
+                                "FAST_PARSED_RIDE_CARD fare=${ride.fare} pickup=${ride.pickup} " +
+                                    "trip=${ride.trip} source=${ride.source}"
+                            )
+                            showParsedRideAfterCleanCapture(
+                                ParsedRide(
+                                    fare = ride.fare,
+                                    pickup = ride.pickup,
+                                    trip = ride.trip
+                                )
+                            )
+                            isProcessing = false
+                            bitmap.recycle()
+                            return@addOnSuccessListener
+                        }
 
-                    if (distances.size < 2) {
+                    val standardDistances = extractDistances(cleanFullText)
+                    if (standardDistances.size < 2) {
                         Log.d("TripValueOCR", "FAST_DISTANCES_MISSING")
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
 
-                    val fareRects = listOfNotNull(
-                        findFareImageRect(fullResult, expandOcrBlock = true),
-                        findFareImageRect(fullResult, expandOcrBlock = false),
-                        findFareImageRect(fullResult, forceProductAnchor = true)
-                    ).distinctBy { "${it.left}:${it.top}:${it.right}:${it.bottom}" }
-
-                    val imageFareCandidates = mutableListOf<Double>()
-                    for ((attempt, fareRect) in fareRects.withIndex()) {
-                        val detectedFare = ArabicDigitImageReader.detect(
-                            context = this,
-                            source = bitmap,
-                            fareRect = fareRect,
-                            pickup = distances[0],
-                            trip = distances[1]
+                    if (
+                        processStandardArabicFarePath(
+                            bitmap = bitmap,
+                            fullResult = fullResult,
+                            parsedTextCard = parsedTextCard,
+                            distances = standardDistances
                         )
-                        Log.d(
-                            "TripValueOCR",
-                            "FARE_IMAGE_ATTEMPT=${attempt + 1}/${fareRects.size} rect=$fareRect result=$detectedFare"
-                        )
-                        detectedFare?.let(imageFareCandidates::add)
-                        // The first rectangle is the OCR block with generous
-                        // horizontal padding, so a safe result already includes
-                        // every leading fare glyph. Keep the normal fast path.
-                        // Only fall through to tight + product-anchor crops when
-                        // this expanded read fails (the 388.98 -> 88.98 case).
-                        if (attempt == 0 && detectedFare != null) break
-                    }
-                    val imageFare = selectCompleteFareCandidate(imageFareCandidates)
-
-                    if (imageFare != null) {
-                        Log.d(
-                            "TripValueOCR",
-                            "FAST_PARSED_DIGIT_IMAGE_FARE fare=$imageFare pickup=${distances[0]} trip=${distances[1]}"
-                        )
-                        showParsedRideAfterCleanCapture(
-                            ParsedRide(
-                                fare = imageFare,
-                                pickup = distances[0],
-                                trip = distances[1],
-                                requiresSecondFrame = false
-                            )
-                        )
-                        isProcessing = false
-                        bitmap.recycle()
-                        return@addOnSuccessListener
-                    }
-
-                    val textFare = if (
-                        parsedTextCard?.source == "spatial_fare_near_uber_card"
                     ) {
-                        Log.d(
-                            "TripValueOCR",
-                            "SKIP_ARABIC_SPATIAL_TEXT_FALLBACK fare=${parsedTextCard.fare}"
-                        )
-                        null
-                    } else {
-                        findBestTextFareFromBlocks(fullResult, distances[0], distances[1])
-                    }
-
-                    if (textFare != null) {
-                        Log.d(
-                            "TripValueOCR",
-                            "FAST_PARSED_TEXT_FARE fare=$textFare pickup=${distances[0]} trip=${distances[1]}"
-                        )
-
-                        showParsedRideAfterCleanCapture(
-                            ParsedRide(
-                                fare = textFare,
-                                pickup = distances[0],
-                                trip = distances[1]
-                            )
-                        )
-
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
 
-                    // Full-screen numeric fallbacks can turn the clock/status text
-                    // (for example 3:25:20 -> 325.20) into a fake fare. Only inspect
-                    // blocks inside the ride card's fare band.
-                    val fullFare = detectPriceV2FromBlocks(fullResult, bitmap.width, bitmap.height)
-
-                    if (fullFare != null && isPlausibleRideValue(fullFare, distances[0], distances[1])) {
-                        Log.d(
-                            "TripValueOCR",
-                            "FAST_PARSED_FULL_FARE fare=$fullFare pickup=${distances[0]} trip=${distances[1]}"
-                        )
-
-                        showParsedRideAfterCleanCapture(
-                            ParsedRide(
-                                fare = fullFare,
-                                pickup = distances[0],
-                                trip = distances[1]
-                            )
-                        )
-
+                    var distances = extractDistances(cleanFullText)
+                    if (distances.size < 2) {
+                        Log.d("TripValueOCR", "FAST_ANCHOR_DISTANCES_MISSING")
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
-                    } else if (fullFare != null) {
-                        Log.d("TripValueOCR", "FAST_FULL_FARE_REJECTED fare=$fullFare distances=$distances")
                     }
 
                     val anchor = findUberAnchor(fullResult)
@@ -912,7 +915,9 @@ class OcrCaptureService : Service() {
                                     ParsedRide(
                                         fare = fare,
                                         pickup = distances[0],
-                                        trip = distances[1]
+                                        trip = distances[1],
+                                        requiresSecondFrame = false,
+                                        fareTrust = FareTrust.DIGIT
                                     )
                                 )
                             } else if (fare != null) {
@@ -952,15 +957,53 @@ class OcrCaptureService : Service() {
     }
 
     private fun processOverlayVisibilityFrame(source: Bitmap) {
+        val watchedGeneration = overlayGeneration
+        val watchedRide = PresentedRideStore.snapshotFresh()
+            ?: PendingRideStore.snapshotFresh()
         val isReservation = currentOverlayIsReservation ||
             PendingRideStore.snapshotFresh()?.isReservation == true
+        val overlayAgeMs = SystemClock.elapsedRealtime() - lastOverlayShownAtMs
+        // Compact phones: never leave the first banner up indefinitely if OCR
+        // keeps false-positive "card still visible" reads on garbled frames.
+        if (
+            isCompactScreen(source.height) &&
+            overlayAgeMs > overlayAutoHideMs + overlayShowAnimationMs + 500L
+        ) {
+            mainHandler.post {
+                if (
+                    overlayGeneration == watchedGeneration &&
+                    (overlayView != null || overlayCloseView != null)
+                ) {
+                    clearOfferPresentationGate("compact_overlay_max_age")
+                    removeOverlay()
+                    Log.d("TripValueOCR", "COMPACT_OVERLAY_MAX_AGE_DISMISS ageMs=$overlayAgeMs")
+                }
+            }
+            isProcessing = false
+            if (!source.isRecycled) source.recycle()
+            return
+        }
+        // Once a fare is confirmed and shown, ignore garbled OCR misses for a
+        // few seconds. Real Accept/X still dismiss through Accessibility.
+        if (overlayAgeMs in 0L..4_000L) {
+            overlayMissingCardFrames = 0
+            isProcessing = false
+            if (!source.isRecycled) source.recycle()
+            return
+        }
         // Long-distance cards are taller and Uber moves the product anchor
         // above the normal 42% crop boundary (for example the 609.77 / 96 km
         // card). Cropping that layout cut "UberX Saver" in half and produced
         // a false card-gone signal immediately after showing the overlay.
-        val tallLongDistanceCard = !lastOverlayTrip.isNaN() && lastOverlayTrip >= 80.0
+        val tallLongDistanceCard =
+            (!lastOverlayTrip.isNaN() && lastOverlayTrip >= 30.0) ||
+                (!lastOverlayFare.isNaN() && lastOverlayFare >= 300.0)
+        val compactScreen = isCompactScreen(source.height)
         val cropTop = if (
-            isReservation || currentOverlayIsEnglishOffer || tallLongDistanceCard
+            isReservation ||
+            currentOverlayIsEnglishOffer ||
+            tallLongDistanceCard ||
+            compactScreen
         ) {
             0
         } else {
@@ -975,29 +1018,37 @@ class OcrCaptureService : Service() {
         recognizer.process(InputImage.fromBitmap(watchBitmap, 0))
             .addOnSuccessListener(ocrCallbackExecutor) { result ->
                 val withoutOwnBanner = stripOwnOverlayLines(normalizeText(result.text))
-                val cardVisible = looksLikeRideRequest(withoutOwnBanner) ||
-                    looksLikeReservationRequest(withoutOwnBanner) ||
-                    looksLikeEnglishOfferForVisibility(withoutOwnBanner)
+                val ocrCardVisible = looksLikeOfferCardForOverlayWatch(withoutOwnBanner)
+                // A04s OCR often false-positives card anchors; trust accessibility
+                // on compact when deciding whether the Uber card is still present.
+                val cardVisible = if (compactScreen) {
+                    ocrCardVisible && MyAccessibilityService.hasVisibleOfferCardOnScreen()
+                } else {
+                    ocrCardVisible
+                }
                 if (!cardVisible) {
                     overlayMissingCardFrames += 1
                     Log.d(
                         "TripValueOCR",
                         "OVERLAY_FAST_CARD_MISSING_FRAME=$overlayMissingCardFrames"
                     )
+                    // One transitional/radar frame frequently hides most of
+                    // the next Uber card while it is still on screen. Never
+                    // dismiss a newly presented offer from that single OCR
+                    // miss. Real Accept/Match/X actions still use the separate
+                    // immediate Accessibility path, so their close speed is
+                    // unchanged.
                     val requiredMissingFrames = when {
-                        // Keep reservation banners for their normal lifetime.
-                        // Accessibility still closes them immediately on a
-                        // real Uber action, while transient OCR misses cannot
-                        // suppress the same booking for ten seconds.
-                        isReservation -> 20
-                        currentOverlayIsEnglishOffer -> 2
-                        else -> 2
+                        isReservation -> 12
+                        compactScreen -> 10
+                        else -> 8
                     }
                     if (overlayMissingCardFrames >= requiredMissingFrames) {
-                        MyAccessibilityService.onOfferCardGoneConfirmedByOcr()
-                        mainHandler.post {
-                            suppressAndDismissOverlay("fast_ocr_offer_card_disappeared")
-                        }
+                        MyAccessibilityService.onOfferCardGoneConfirmedByOcr(watchedRide)
+                        requestOverlayDismiss(
+                            "fast_ocr_offer_card_disappeared",
+                            watchedGeneration
+                        )
                         Log.d("TripValueOCR", "OVERLAY_FAST_HIDE_CARD_GONE")
                     }
                 } else {
@@ -1015,12 +1066,301 @@ class OcrCaptureService : Service() {
             }
     }
 
+    private fun isCompactScreen(screenHeightPx: Int = resources.displayMetrics.heightPixels): Boolean =
+        DeviceProfile.isCompactScreen(screenHeightPx)
+
+    private fun clearOfferPresentationGate(reason: String) {
+        lastKey = ""
+        lastSentAt = 0L
+        lockedOverlayFareTrust = FareTrust.TEXT
+        unconfirmedRide = null
+        unconfirmedRideAtMs = 0L
+        // Stale lastOverlay* values poison same-card / locked-fare checks on
+        // the next Uber request. Always wipe them when the gate reopens.
+        lastOverlayFare = Double.NaN
+        lastOverlayPickup = Double.NaN
+        lastOverlayTrip = Double.NaN
+        pendingOverlayAfterCapture = null
+        Log.d("TripValueOCR", "OCR Reset reason=$reason")
+    }
+
+    /** Full per-ride wipe used when an offer session ends (card gone / dismiss). */
+    private fun resetOcrRideSessionState() {
+        clearOfferPresentationGate("session_finished")
+        suppressOverlayUntilMs = 0L
+        suppressedFare = Double.NaN
+        suppressedPickup = Double.NaN
+        suppressedTrip = Double.NaN
+        consecutiveNoCardFrames = 0
+        overlayMissingCardFrames = 0
+        pendingOverlayAfterCapture = null
+        rideDetectionCoordinator.invalidateCardCache("session_finished")
+        Log.d("TripValueOCR", "Overlay Cleared reason=session_finished")
+    }
+
+    private fun finishCurrentRideSession(reason: String) {
+        // Single authoritative wipe: session manager runs OCR + a11y clear hooks
+        // and empties Pending/Presented stores. Do not also post notifyOfferCardGone
+        // (that async discard can delete a brand-new pending offer that arrives
+        // a few ms later).
+        RideSessionManager.finishSession(reason)
+    }
+
+    private fun offerPresentationKey(parsed: ParsedRide): String =
+        "${parsed.isReservation}-${parsed.fare}-${parsed.pickup}-${parsed.trip}"
+
+    /** Binds presentation to a new session when fare/distances identify a different card. */
+    private fun ensureSessionForPresentation(parsed: ParsedRide, key: String): RideSessionManager.RideSession {
+        val presented = PresentedRideStore.snapshotFresh()
+        val differentFromPresented = presented != null &&
+            (
+                kotlin.math.abs(parsed.fare - presented.fare) > 0.08 ||
+                    kotlin.math.abs(parsed.pickup - presented.pickup) > 0.20 ||
+                    kotlin.math.abs(parsed.trip - presented.trip) > 0.20
+                )
+        val differentFromLastOverlay =
+            !lastOverlayFare.isNaN() &&
+                (
+                    kotlin.math.abs(parsed.fare - lastOverlayFare) > 0.08 ||
+                        kotlin.math.abs(parsed.pickup - lastOverlayPickup) > 0.20 ||
+                        kotlin.math.abs(parsed.trip - lastOverlayTrip) > 0.20
+                    )
+        val differentFromLastKey = lastKey.isNotEmpty() && key != lastKey
+        return if (
+            RideSessionManager.isActive() &&
+            (differentFromPresented || differentFromLastOverlay || differentFromLastKey)
+        ) {
+            RideSessionManager.startNewSession("ocr_different_offer")
+        } else {
+            RideSessionManager.ensureActiveSession("ocr_present")
+        }
+    }
+
+    /**
+     * Non-compact phones keep the one-banner-per-card gate until card_gone
+     * clears lastKey. Compact phones allow the same key again after 10 s.
+     */
+    private fun shouldSkipDuplicatePresentation(
+        key: String,
+        now: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (key != lastKey) return false
+        if (isCompactScreen()) {
+            return now - lastSentAt <= 10_000L
+        }
+        Log.d("TripValueOCR", "SHOW_SKIPPED_ALREADY_PRESENTED key=$key")
+        return true
+    }
+
+    private enum class FareTrust {
+        TEXT,
+        ACCESSIBILITY,
+        DIGIT
+    }
+
+    /** Compact phones: single fast path from PendingRideStore on accessibility offer. */
+    private fun showCompactPendingOfferFromStore(source: String) {
+        val pending = PendingRideStore.snapshotFresh()?.takeIf { !it.isReservation }
+        if (pending == null) {
+            handler.post { captureAndAnalyze() }
+            return
+        }
+        val overlayVisible = overlayView != null || overlayCloseView != null
+        val replacingOffer = overlayVisible &&
+            (
+                lastOverlayFare.isNaN() ||
+                    kotlin.math.abs(pending.fare - lastOverlayFare) > 0.08 ||
+                    kotlin.math.abs(pending.pickup - lastOverlayPickup) > 0.20 ||
+                    kotlin.math.abs(pending.trip - lastOverlayTrip) > 0.20
+                )
+        if (replacingOffer) {
+            clearOfferPresentationGate("compact_new_offer")
+            suppressOverlayUntilMs = 0L
+            suppressedFare = Double.NaN
+            suppressedPickup = Double.NaN
+            suppressedTrip = Double.NaN
+            removeOverlay()
+            Log.d("TripValueOCR", "COMPACT_OVERLAY_REPLACED source=$source fare=${pending.fare}")
+            Log.i(
+                "TripValueOCR",
+                "Overlay Updated session=${RideSessionManager.currentSessionId()} " +
+                    "source=$source fare=${pending.fare}"
+            )
+        }
+        RideSessionManager.ensureActiveSession("compact_pending_offer")
+        RideSessionManager.updateState(
+            RideSessionState.ANALYZING,
+            "compact source=$source fare=${pending.fare}"
+        )
+        currentFrameCashPayment = MyAccessibilityService.hasCashPaymentOnUberScreen()
+        Log.d(
+            "TripValueOCR",
+            "COMPACT_PENDING_OFFER source=$source fare=${pending.fare} " +
+                "pickup=${pending.pickup} trip=${pending.trip}"
+        )
+        handleParsedRide(
+            ParsedRide(
+                fare = pending.fare,
+                pickup = pending.pickup,
+                trip = pending.trip,
+                requiresSecondFrame = false,
+                fareTrust = FareTrust.ACCESSIBILITY
+            ),
+            compactForceReplace = replacingOffer
+        )
+    }
+
+    /** Non-compact phones: accessibility text is fast and reliable when present. */
+    private fun tryAccessibilityArabicOffer(): ParsedRide? {
+        MyAccessibilityService.getFreshAccessibilityOffer()?.let { fresh ->
+            return ParsedRide(
+                fare = fresh.fare,
+                pickup = fresh.pickup,
+                trip = fresh.trip,
+                requiresSecondFrame = false,
+                fareTrust = FareTrust.ACCESSIBILITY
+            )
+        }
+
+        // After a finished session, stale pending / screen text must never
+        // re-feed Ride #N-1 into the next analysis cycle.
+        if (!RideSessionManager.isActive()) {
+            return null
+        }
+
+        val screenParsed =
+            AccessibilityParser.parse(MyAccessibilityService.getLatestOfferScreenText())
+                ?: return null
+
+        PendingRideStore.snapshotFresh()?.takeIf { !it.isReservation }?.let { pending ->
+            val matchesScreen =
+                kotlin.math.abs(screenParsed.fare - pending.fare) <= 0.08 &&
+                    kotlin.math.abs(screenParsed.pickup - pending.pickup) <= 0.20 &&
+                    kotlin.math.abs(screenParsed.trip - pending.trip) <= 0.20
+            if (matchesScreen) {
+                return ParsedRide(
+                    fare = pending.fare,
+                    pickup = pending.pickup,
+                    trip = pending.trip,
+                    requiresSecondFrame = false,
+                    fareTrust = FareTrust.ACCESSIBILITY
+                )
+            }
+            Log.d(
+                "TripValueOCR",
+                "STALE_PENDING_IGNORED pendingFare=${pending.fare} screenFare=${screenParsed.fare}"
+            )
+        }
+
+        return ParsedRide(
+            fare = screenParsed.fare,
+            pickup = screenParsed.pickup,
+            trip = screenParsed.trip,
+            requiresSecondFrame = false,
+            fareTrust = FareTrust.ACCESSIBILITY
+        )
+    }
+
+    /**
+     * A71 golden path: digit OCR first, then text/full fare fallbacks.
+     * Returns true when a fare was shown.
+     */
+    private fun processStandardArabicFarePath(
+        bitmap: Bitmap,
+        fullResult: Text,
+        parsedTextCard: RideCardParser.RideValues?,
+        distances: List<Double>
+    ): Boolean {
+        val fareRects = listOfNotNull(
+            findFareImageRect(fullResult, expandOcrBlock = true),
+            findFareImageRect(fullResult, expandOcrBlock = false),
+            findFareImageRect(fullResult, forceProductAnchor = true)
+        ).distinctBy { "${it.left}:${it.top}:${it.right}:${it.bottom}" }
+
+        val imageFareCandidates = mutableListOf<Double>()
+        for ((attempt, fareRect) in fareRects.withIndex()) {
+            val detectedFare = ArabicDigitImageReader.detect(
+                context = this,
+                source = bitmap,
+                fareRect = fareRect,
+                pickup = distances[0],
+                trip = distances[1]
+            )
+            Log.d(
+                "TripValueOCR",
+                "FARE_IMAGE_ATTEMPT=${attempt + 1}/${fareRects.size} rect=$fareRect result=$detectedFare"
+            )
+            detectedFare?.let(imageFareCandidates::add)
+            if (attempt == 0 && detectedFare != null) break
+        }
+        selectCompleteFareCandidate(imageFareCandidates)?.let { imageFare ->
+            Log.d(
+                "TripValueOCR",
+                "FAST_PARSED_DIGIT_IMAGE_FARE fare=$imageFare pickup=${distances[0]} trip=${distances[1]}"
+            )
+            showParsedRideAfterCleanCapture(
+                ParsedRide(
+                    fare = imageFare,
+                    pickup = distances[0],
+                    trip = distances[1],
+                    requiresSecondFrame = false,
+                    fareTrust = FareTrust.DIGIT
+                )
+            )
+            return true
+        }
+
+        val textFare = if (parsedTextCard?.source == "spatial_fare_near_uber_card") {
+            Log.d(
+                "TripValueOCR",
+                "SKIP_ARABIC_SPATIAL_TEXT_FALLBACK fare=${parsedTextCard.fare}"
+            )
+            null
+        } else {
+            findBestTextFareFromBlocks(fullResult, distances[0], distances[1])
+        }
+        if (textFare != null) {
+            Log.d(
+                "TripValueOCR",
+                "FAST_PARSED_TEXT_FARE fare=$textFare pickup=${distances[0]} trip=${distances[1]}"
+            )
+            showParsedRideAfterCleanCapture(
+                ParsedRide(
+                    fare = textFare,
+                    pickup = distances[0],
+                    trip = distances[1]
+                )
+            )
+            return true
+        }
+
+        val fullFare = detectPriceV2FromBlocks(fullResult, bitmap.width, bitmap.height)
+        if (fullFare != null && isPlausibleRideValue(fullFare, distances[0], distances[1])) {
+            Log.d(
+                "TripValueOCR",
+                "FAST_PARSED_FULL_FARE fare=$fullFare pickup=${distances[0]} trip=${distances[1]}"
+            )
+            showParsedRideAfterCleanCapture(
+                ParsedRide(
+                    fare = fullFare,
+                    pickup = distances[0],
+                    trip = distances[1]
+                )
+            )
+            return true
+        } else if (fullFare != null) {
+            Log.d("TripValueOCR", "FAST_FULL_FARE_REJECTED fare=$fullFare distances=$distances")
+        }
+        return false
+    }
+
     private fun cropUberOfferArea(bitmap: Bitmap): Bitmap {
         // PriceDetector V2: one OCR pass on full screen.
         return bitmap
     }
 
     private fun saveDebugBitmapIfNeeded(fullBitmap: Bitmap, ocrBitmap: Bitmap) {
+        if (CPUOptimizer.shouldDeferDebugScreenshots()) return
         val now = System.currentTimeMillis()
         if (now - lastDebugSavedAt < 60000) return
 
@@ -1650,7 +1990,28 @@ class OcrCaptureService : Service() {
         return Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
     }
 
-    private fun handleParsedRide(parsed: ParsedRide) {
+    private fun handleParsedRide(
+        parsed: ParsedRide,
+        compactForceReplace: Boolean = false
+    ) {
+        val presentedRide = PresentedRideStore.snapshotFresh()
+        val isSwappedRepeat = presentedRide != null &&
+            kotlin.math.abs(parsed.fare - presentedRide.fare) <= 0.05 &&
+            kotlin.math.abs(parsed.pickup - presentedRide.trip) <= 0.20 &&
+            kotlin.math.abs(parsed.trip - presentedRide.pickup) <= 0.20
+        if (isSwappedRepeat) {
+            Log.d(
+                "TripValueOCR",
+                "REJECTED_SWAPPED_REPEAT fare=${parsed.fare} " +
+                    "pickup=${parsed.pickup} trip=${parsed.trip}"
+            )
+            return
+        }
+
+        if (!compactForceReplace && shouldRejectLockedFareChange(parsed)) {
+            return
+        }
+
         if (SystemClock.elapsedRealtime() < suppressOverlayUntilMs) {
             val sameDismissedRide =
                 !suppressedFare.isNaN() &&
@@ -1664,6 +2025,28 @@ class OcrCaptureService : Service() {
                 return
             }
 
+            // Immediately after Uber replaces/closes a card, its transitional
+            // frame can briefly lose the leading digit (128.76 -> 28.76, or
+            // 11.6 km -> 1.6 km). Ignore only that narrowly identified frame;
+            // every genuinely different offer remains on the zero-delay path.
+            val transitionAgeMs = SystemClock.elapsedRealtime() - overlayDismissedAtMs
+            val samePickup = !suppressedPickup.isNaN() &&
+                kotlin.math.abs(parsed.pickup - suppressedPickup) <= 0.20
+            val truncatedFare = !suppressedFare.isNaN() &&
+                suppressedFare >= 100.0 && parsed.fare < 100.0 &&
+                kotlin.math.abs((suppressedFare % 100.0) - parsed.fare) <= 0.08
+            val truncatedTrip = !suppressedTrip.isNaN() &&
+                suppressedTrip >= 10.0 && parsed.trip < 10.0 &&
+                kotlin.math.abs((suppressedTrip % 10.0) - parsed.trip) <= 0.20
+            if (transitionAgeMs in 0L..1_200L && samePickup && (truncatedFare || truncatedTrip)) {
+                Log.d(
+                    "TripValueOCR",
+                    "TRANSITIONAL_FRAME_REJECTED fare=${parsed.fare} " +
+                        "pickup=${parsed.pickup} trip=${parsed.trip} ageMs=$transitionAgeMs"
+                )
+                return
+            }
+
             // A genuinely different offer must never wait for the old card's
             // suppression timeout.
             suppressOverlayUntilMs = 0L
@@ -1674,25 +2057,52 @@ class OcrCaptureService : Service() {
         }
 
         if (parsed.requiresSecondFrame) {
-            val nowElapsed = SystemClock.elapsedRealtime()
-            val previous = unconfirmedRide
-            val agreesWithPrevious =
-                previous != null &&
-                    nowElapsed - unconfirmedRideAtMs <= 2_500L &&
-                    kotlin.math.abs(previous.fare - parsed.fare) <= 0.50 &&
-                    kotlin.math.abs(previous.pickup - parsed.pickup) <= 0.20 &&
-                    kotlin.math.abs(previous.trip - parsed.trip) <= 0.20
-
-            if (!agreesWithPrevious) {
-                unconfirmedRide = parsed
-                unconfirmedRideAtMs = nowElapsed
+            val overlayVisible = overlayView != null || overlayCloseView != null
+            if (overlayVisible && !isCompactScreen() && lockedOverlayFareTrust >= FareTrust.ACCESSIBILITY) {
                 Log.d(
                     "TripValueOCR",
-                    "FARE_AWAITING_SECOND_FRAME fare=${parsed.fare} pickup=${parsed.pickup} trip=${parsed.trip}"
+                    "OVERLAY_FARE_LOCKED_SKIP_SECOND_FRAME fare=${parsed.fare} locked=$lockedOverlayFareTrust"
                 )
                 return
             }
-            Log.d("TripValueOCR", "FARE_CONFIRMED_TWO_FRAMES fare=${parsed.fare}")
+            if (overlayVisible) {
+                val sameDistances = !lastOverlayPickup.isNaN() && !lastOverlayTrip.isNaN() &&
+                    kotlin.math.abs(parsed.pickup - lastOverlayPickup) <= 0.20 &&
+                    kotlin.math.abs(parsed.trip - lastOverlayTrip) <= 0.20
+                val differentFare = !lastOverlayFare.isNaN() &&
+                    kotlin.math.abs(parsed.fare - lastOverlayFare) > 0.08
+                if (!sameDistances || !differentFare) {
+                    return
+                }
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val previous = unconfirmedRide
+                val agreesWithPrevious =
+                    previous != null &&
+                        nowElapsed - unconfirmedRideAtMs <= 2_500L &&
+                        kotlin.math.abs(previous.fare - parsed.fare) <= 0.08 &&
+                        kotlin.math.abs(previous.pickup - parsed.pickup) <= 0.20 &&
+                        kotlin.math.abs(previous.trip - parsed.trip) <= 0.20
+
+                if (!agreesWithPrevious) {
+                    unconfirmedRide = parsed
+                    unconfirmedRideAtMs = nowElapsed
+                    Log.d(
+                        "TripValueOCR",
+                        "FARE_AWAITING_SECOND_FRAME_UPDATE fare=${parsed.fare} pickup=${parsed.pickup} trip=${parsed.trip}"
+                    )
+                    return
+                }
+                Log.d("TripValueOCR", "FARE_CONFIRMED_UPDATE fare=${parsed.fare}")
+                unconfirmedRide = null
+                unconfirmedRideAtMs = 0L
+                lockedOverlayFareTrust = FareTrust.TEXT
+                lastKey = ""
+            } else {
+                Log.d(
+                    "TripValueOCR",
+                    "FARE_ACCEPTED_FIRST_FRAME fare=${parsed.fare} pickup=${parsed.pickup} trip=${parsed.trip}"
+                )
+            }
         } else {
             Log.d("TripValueOCR", "FARE_ACCEPTED_SPATIAL_IMAGE_FIRST_FRAME fare=${parsed.fare}")
         }
@@ -1742,7 +2152,7 @@ class OcrCaptureService : Service() {
                 parsed.tripMinutes > evaluation.maxTripMinutes
         val isGood = rate >= evaluation.minimumRate && !timeRejected
 
-        val key = "${parsed.isReservation}-${parsed.fare}-${parsed.pickup}-${parsed.trip}"
+        val key = offerPresentationKey(parsed)
         val now = System.currentTimeMillis()
 
         // Unlike normal offers, a reservation details page may remain open for
@@ -1754,7 +2164,15 @@ class OcrCaptureService : Service() {
             return
         }
 
-        if (key != lastKey || now - lastSentAt > 10000) {
+        // Present one banner per physical Uber card. Non-compact phones keep
+        // the gate until card_gone clears lastKey so an auto-hidden banner
+        // cannot respawn on the same card.
+        if (!shouldSkipDuplicatePresentation(key, now) || compactForceReplace) {
+            val session = ensureSessionForPresentation(parsed, key)
+            RideSessionManager.updateState(
+                RideSessionState.READY,
+                "fare=${parsed.fare} pickup=${parsed.pickup} trip=${parsed.trip}"
+            )
             lastKey = key
             lastSentAt = now
             if (parsed.isReservation) {
@@ -1769,6 +2187,11 @@ class OcrCaptureService : Service() {
                     "trip=${parsed.trip} rate=$rate minRate=${evaluation.minimumRate} " +
                     "includePickup=${evaluation.includePickup} cash=${parsed.isCashPayment}"
             )
+            Log.i(
+                "TripValueOCR",
+                "Overlay Updated session=${session.id} fare=${parsed.fare} " +
+                    "pickup=${parsed.pickup} trip=${parsed.trip}"
+            )
 
             PendingRideStore.update(
                 PendingRide(
@@ -1781,21 +2204,21 @@ class OcrCaptureService : Service() {
                     tripMinutes = parsed.tripMinutes
                 )
             )
+            // History must use this immutable presentation snapshot, not a
+            // later best-effort Accessibility parse of the same Uber card.
+            PresentedRideStore.update(PendingRideStore.snapshotFresh()!!)
             lastOverlayFare = parsed.fare
             lastOverlayPickup = parsed.pickup
             lastOverlayTrip = parsed.trip
+            lockedOverlayFareTrust = parsed.fareTrust
             currentOverlayIsEnglishOffer = parsed.isEnglishOffer
             currentOverlayIsReservation = parsed.isReservation
             Log.d("TripValueOCR", "PENDING_RIDE_UPDATED key=$key isGood=$isGood")
 
-            showDecisionNotification(
-                isGood = isGood,
-                fare = parsed.fare,
-                pickup = parsed.pickup,
-                trip = parsed.trip,
-                rate = rate
-            )
-
+            // The overlay is the driver's time-critical UI. Android's
+            // NotificationManager may block for seconds on a busy device, so
+            // enqueue the overlay first and publish the secondary notification
+            // only afterwards.
             showTopOverlay(
                 isGood = isGood,
                 fare = parsed.fare,
@@ -1808,6 +2231,7 @@ class OcrCaptureService : Service() {
                 , isReservation = parsed.isReservation,
                 isCashPayment = parsed.isCashPayment
             )
+
         }
     }
 
@@ -3027,10 +3451,65 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         val trip: Double,
         val tripMinutes: Int? = null,
         val requiresSecondFrame: Boolean = true,
+        val fareTrust: FareTrust = FareTrust.TEXT,
         val isReservation: Boolean = false,
         val isCashPayment: Boolean = false,
         val isEnglishOffer: Boolean = false
     )
+
+    private fun isSameOfferCard(parsed: ParsedRide): Boolean =
+        !lastOverlayPickup.isNaN() && !lastOverlayTrip.isNaN() &&
+            kotlin.math.abs(parsed.pickup - lastOverlayPickup) <= 0.20 &&
+            kotlin.math.abs(parsed.trip - lastOverlayTrip) <= 0.20
+
+    /**
+     * After a trusted fare is shown, ignore weaker OCR reads for the same card.
+     * Digit OCR may still upgrade accessibility/text fares on compact phones.
+     */
+    private fun shouldRejectLockedFareChange(parsed: ParsedRide): Boolean {
+        if (
+            isCompactScreen() &&
+            overlayView == null &&
+            overlayCloseView == null
+        ) {
+            return false
+        }
+        if (lastKey.isEmpty()) return false
+        // Radar on compact: a different fare is always a new card even when
+        // pickup/trip look similar on the transitional frame.
+        if (isCompactScreen()) {
+            val differentFare = !lastOverlayFare.isNaN() &&
+                kotlin.math.abs(parsed.fare - lastOverlayFare) > 0.08
+            if (differentFare) {
+                Log.d(
+                    "TripValueOCR",
+                    "COMPACT_NEW_FARE_ALLOWED fare=${parsed.fare} prev=$lastOverlayFare"
+                )
+                return false
+            }
+        }
+        if (!isSameOfferCard(parsed)) return false
+        val sameFare = !lastOverlayFare.isNaN() &&
+            kotlin.math.abs(parsed.fare - lastOverlayFare) <= 0.08
+        if (sameFare) {
+            Log.d("TripValueOCR", "OVERLAY_DUPLICATE_SKIPPED fare=${parsed.fare}")
+            return true
+        }
+        if (parsed.fareTrust.ordinal <= lockedOverlayFareTrust.ordinal) {
+            Log.d(
+                "TripValueOCR",
+                "OVERLAY_FARE_LOCKED shown=$lastOverlayFare new=${parsed.fare} " +
+                    "shownTrust=$lockedOverlayFareTrust newTrust=${parsed.fareTrust}"
+            )
+            return true
+        }
+        Log.d(
+            "TripValueOCR",
+            "OVERLAY_FARE_UPGRADE shown=$lastOverlayFare new=${parsed.fare} trust=${parsed.fareTrust}"
+        )
+        lastKey = ""
+        return false
+    }
 
     private fun detectsCashPayment(raw: String): Boolean {
         val text = normalizeText(raw).lowercase(Locale.ROOT)
@@ -3230,6 +3709,33 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         val route = text.contains("away") || text.contains("trip") ||
             Regex("""\d+(?:\.\d+)?\s*km""").containsMatchIn(text)
         return product && (payment || route)
+    }
+
+    /**
+     * Relaxed card visibility while the overlay is already shown. ML Kit on
+     * low-end phones often garbles the product row but still exposes X and
+     * distance parentheses.
+     */
+    private fun looksLikeOfferCardForOverlayWatch(raw: String): Boolean {
+        if (looksLikeRideRequest(raw)) return true
+        if (looksLikeReservationRequest(raw)) return true
+        if (looksLikeEnglishOfferForVisibility(raw)) return true
+
+        val lower = stripOwnOverlayLines(raw).lowercase()
+        if (isClearlyNotRideRequest(lower)) return false
+
+        val parenthesizedDistances =
+            Regex("""\([^)]*\d+(?:\.\d+)?[^)]*\)""").findAll(lower).count()
+        if (parenthesizedDistances >= 2) return true
+
+        val hasStandaloneClose = lower.lineSequence().any { it.trim() == "x" }
+        val hasDistanceShape =
+            parenthesizedDistances >= 1 ||
+                lower.contains("km") ||
+                lower.contains("كلم") ||
+                lower.contains("lual") ||
+                lower.contains("lua")
+        return hasStandaloneClose && hasDistanceShape
     }
 
     private fun looksLikeReservationRequest(raw: String): Boolean {
@@ -3772,22 +4278,47 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             return
         }
 
+        if (isCompactScreen()) {
+            val presentationKey = "$isReservation-${fare}-${pickup}-${trip}"
+            val overlayVisible = overlayView != null || overlayCloseView != null
+            if (overlayVisible && presentationKey == lastKey) {
+                Log.d("TripValueOCR", "COMPACT_OVERLAY_REFRESH_SKIPPED key=$presentationKey")
+                return
+            }
+            if (
+                overlayVisible &&
+                (
+                    lastOverlayFare.isNaN() ||
+                        kotlin.math.abs(fare - lastOverlayFare) > 0.08 ||
+                        kotlin.math.abs(pickup - lastOverlayPickup) > 0.20 ||
+                        kotlin.math.abs(trip - lastOverlayTrip) > 0.20
+                    )
+            ) {
+                Log.d(
+                    "TripValueOCR",
+                    "COMPACT_OVERLAY_REPLACE_VISIBLE fare=$fare prev=$lastOverlayFare"
+                )
+                removeOverlay()
+            }
+        }
+
         // Each presentation owns a generation. This permits a genuinely new
         // card to appear even a few milliseconds after the previous card was
         // closed, while stale callbacks from the old card remain harmless.
         overlayGeneration += 1L
         val requestedGeneration = overlayGeneration
-        mainHandler.post {
+        mainHandler.postAtFrontOfQueue {
+            Log.d("TripValueOCR", "OVERLAY_MAIN_BUILD_START generation=$requestedGeneration")
             if (serviceDestroyed || requestedGeneration != overlayGeneration) {
                 Log.d("TripValueOCR", "OVERLAY_SHOW_CANCELLED_STALE_REQUEST")
-                return@post
+                return@postAtFrontOfQueue
             }
             try {
                 removeOverlay()
 
                 if (serviceDestroyed || requestedGeneration != overlayGeneration) {
                     Log.d("TripValueOCR", "OVERLAY_SHOW_CANCELLED_AFTER_REMOVE")
-                    return@post
+                    return@postAtFrontOfQueue
                 }
 
                 val excellent = isGood && rate >= 10.0
@@ -3800,6 +4331,12 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 val density = resources.displayMetrics.density
 
                 val root = LinearLayout(this).apply {
+                    // The decision must be visible in the same frame in which
+                    // WindowManager adds it. Starting at alpha=0 made a busy
+                    // device report OVERLAY_WINDOW_ADDED while RenderThread had
+                    // not yet produced the first animation frame, so drivers
+                    // could miss the banner completely.
+                    alpha = 1f
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
                     setPadding((12 * density).toInt(), (9 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
@@ -3903,7 +4440,8 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     }
                     elevation = 8f * density
                     setOnClickListener {
-                        if (overlayView === root) {
+                        if (overlayView === root && !overlayActionInProgress) {
+                            overlayActionInProgress = true
                             suppressAndDismissOverlay("manual_close")
                         }
                     }
@@ -4045,8 +4583,16 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 }
 
                 windowManager?.addView(root, params)
+                Log.d("TripValueOCR", "OVERLAY_WINDOW_ADDED generation=$requestedGeneration")
+                overlayActionInProgress = false
                 lastOverlayShownAtMs = SystemClock.elapsedRealtime()
-                overlayHoldUntilMs = SystemClock.elapsedRealtime() + overlayMinVisibleMs
+                val activeAutoHideMs = if (isReservation) {
+                    reservationOverlayAutoHideMs
+                } else {
+                    overlayAutoHideMs
+                }
+                overlayHoldUntilMs =
+                    SystemClock.elapsedRealtime() + overlayShowAnimationMs + activeAutoHideMs
                 overlayView = root
                 overlayCloseView = closeButton
                 overlayPaymentView = paymentView
@@ -4061,6 +4607,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                         .setPackage(packageName)
                 )
 
+
                 val shownOverlay = root
                 val shownClose = closeButton
                 overlayAutoHideRunnable?.let(mainHandler::removeCallbacks)
@@ -4069,11 +4616,18 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     // timer must never hide a newer overlay.
                     if (overlayView === shownOverlay || overlayCloseView === shownClose) {
                         Log.d("TripValueOCR", "OVERLAY_PRIMARY_AUTO_HIDE")
-                        removeOverlay()
+                        animateAndRemoveOverlay(
+                            shownOverlay,
+                            requestedGeneration,
+                            overlayHideAnimationMs
+                        )
                     }
                 }
                 overlayAutoHideRunnable = autoHideRunnable
-                mainHandler.postDelayed(autoHideRunnable, overlayAutoHideMs)
+                mainHandler.postDelayed(
+                    autoHideRunnable,
+                    overlayShowAnimationMs + activeAutoHideMs
+                )
 
                 // Backup watchdog lives on the OCR thread and still requests
                 // removal if the main-thread timer was delayed.
@@ -4084,7 +4638,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                             removeOverlay()
                         }
                     }
-                }, overlayAutoHideMs + 500L)
+                }, overlayShowAnimationMs + activeAutoHideMs + 500L)
             } catch (e: Exception) {
                 Log.e("TripValueOCR", "Overlay failed", e)
                 removeOverlay()
@@ -4153,10 +4707,39 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             overlayCloseView = null
             overlayPaymentView = null
             currentOverlayIsReservation = false
+            // Compact: allow a later card with the same numbers after hide.
+            // A71 keeps lastKey until card_gone / session finish so auto-hide
+            // cannot respawn the same physical offer.
+            if (isCompactScreen()) {
+                lastKey = ""
+                lastSentAt = 0L
+            }
+            Log.d("TripValueOCR", "Overlay Cleared")
         }
     }
 
+    private fun animateAndRemoveOverlay(
+        view: View,
+        generation: Long,
+        durationMs: Long
+    ) {
+        if (durationMs <= overlayActionHideMs) {
+            removeOverlay()
+            return
+        }
+        view.animate()
+            .alpha(0f)
+            .setDuration(durationMs)
+            .withEndAction {
+                if (overlayGeneration == generation && overlayView === view) {
+                    removeOverlay()
+                }
+            }
+            .start()
+    }
+
     private fun suppressAndDismissOverlay(reason: String) {
+        overlayActionInProgress = true
         pendingOverlayAfterCapture = null
         overlaySuppressedForCapture = false
         unconfirmedRide = null
@@ -4170,7 +4753,35 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         overlayAutoHideRunnable?.let(mainHandler::removeCallbacks)
         overlayAutoHideRunnable = null
         removeOverlay()
+        overlayDismissQueued = false
+        // Terminal dismiss (X, Accept/X, card gone): wipe session caches so
+        // Ride #2 cannot inherit PendingRideStore / lastOverlay* from Ride #1.
+        finishCurrentRideSession("overlay_dismissed_$reason")
         Log.d("TripValueOCR", "OVERLAY_DISMISSED_AND_SUPPRESSED reason=$reason")
+    }
+
+    private fun requestOverlayDismiss(
+        reason: String,
+        expectedGeneration: Long = overlayGeneration
+    ) {
+        if (overlayDismissQueued || (overlayView == null && overlayCloseView == null)) return
+        overlayDismissQueued = true
+        mainHandler.postAtFrontOfQueue {
+            if (overlayGeneration != expectedGeneration) {
+                overlayDismissQueued = false
+                Log.d(
+                    "TripValueOCR",
+                    "STALE_OVERLAY_DISMISS_IGNORED reason=$reason " +
+                        "expected=$expectedGeneration current=$overlayGeneration"
+                )
+                return@postAtFrontOfQueue
+            }
+            if (overlayView != null || overlayCloseView != null) {
+                suppressAndDismissOverlay(reason)
+            } else {
+                overlayDismissQueued = false
+            }
+        }
     }
 
     private fun showDecisionNotification(
@@ -4310,6 +4921,10 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
 
     override fun onDestroy() {
         serviceDestroyed = true
+        RideSessionManager.registerOcrClearHook(null)
+        if (RideSessionManager.isActive()) {
+            RideSessionManager.finishSession("service_destroyed")
+        }
         overlayGeneration += 1L
         pendingOverlayAfterCapture = null
         mainHandler.removeCallbacksAndMessages(null)
