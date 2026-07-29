@@ -24,17 +24,9 @@ class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
 
   static bool shouldPersistRideEvent(Map<String, dynamic> payload) {
-    final explicit = payload['isExplicitDecision'];
-    if (explicit is bool) {
-      return explicit;
-    }
-
-    final reason = payload['decisionReason']?.toString().toLowerCase();
-    if (reason == null || reason.isEmpty) {
-      return false;
-    }
-
-    return reason.contains('explicit') || reason.contains('confirm');
+    if (payload['isExplicitDecision'] != true) return false;
+    final reason = payload['decisionReason']?.toString();
+    return reason == 'explicit_accept_control' || reason == 'screen_confirmed';
   }
 
   @override
@@ -311,6 +303,7 @@ class _DashboardScreenState extends State<DashboardScreen>
       _loadStats(),
       _refreshMonitorStatus(),
       _refreshAccessibilityStatus(),
+      _refreshAccountData(),
     ]);
   }
 
@@ -382,7 +375,14 @@ class _DashboardScreenState extends State<DashboardScreen>
   }
 
   Future<void> _persistAcceptedRide(Map<String, dynamic> payload) async {
-    if (!DashboardScreen.shouldPersistRideEvent(payload)) return;
+    if (!DashboardScreen.shouldPersistRideEvent(payload)) {
+      debugPrint(
+        'TripValueHistory: History Save Skipped reason=flutter_gate '
+        'detail=isExplicitDecision=${payload['isExplicitDecision']} '
+        'decisionReason=${payload['decisionReason']}',
+      );
+      return;
+    }
     final fare = (payload['fare'] as num?)?.toDouble();
     final pickup = (payload['pickup'] as num?)?.toDouble();
     final trip = (payload['trip'] as num?)?.toDouble();
@@ -830,35 +830,56 @@ class _DashboardScreenState extends State<DashboardScreen>
                         fontSize: 18, fontWeight: FontWeight.w900),
                   ),
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _openAccessibility,
-                          icon: Icon(
-                            _accessibilityEnabled
-                                ? Icons.check_circle_rounded
-                                : Icons.warning_amber_rounded,
-                            color: _accessibilityEnabled
-                                ? Colors.greenAccent
-                                : Colors.orangeAccent,
-                          ),
-                          label: Text(
-                            ar
-                                ? 'إمكانية الوصول: ${_accessibilityEnabled ? 'مفعلة' : 'متوقفة'}'
-                                : 'Accessibility: ${_accessibilityEnabled ? 'ON' : 'OFF'}',
-                          ),
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final narrow = constraints.maxWidth < 400;
+                      final accessibilityButton = OutlinedButton.icon(
+                        onPressed: _openAccessibility,
+                        icon: Icon(
+                          _accessibilityEnabled
+                              ? Icons.check_circle_rounded
+                              : Icons.warning_amber_rounded,
+                          color: _accessibilityEnabled
+                              ? Colors.greenAccent
+                              : Colors.orangeAccent,
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _openOverlaySettings,
-                          icon: const Icon(Icons.layers_rounded),
-                          label: Text(ar ? 'الظهور فوق التطبيقات' : 'Overlay'),
+                        label: Text(
+                          ar
+                              ? 'إمكانية الوصول: ${_accessibilityEnabled ? 'مفعلة' : 'متوقفة'}'
+                              : 'Accessibility: ${_accessibilityEnabled ? 'ON' : 'OFF'}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
                         ),
-                      ),
-                    ],
+                      );
+                      final overlayButton = OutlinedButton.icon(
+                        onPressed: _openOverlaySettings,
+                        icon: const Icon(Icons.layers_rounded),
+                        label: Text(
+                          ar ? 'الظهور فوق التطبيقات' : 'Overlay',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                        ),
+                      );
+                      if (narrow) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            accessibilityButton,
+                            const SizedBox(height: 10),
+                            overlayButton,
+                          ],
+                        );
+                      }
+                      return Row(
+                        children: [
+                          Expanded(child: accessibilityButton),
+                          const SizedBox(width: 10),
+                          Expanded(child: overlayButton),
+                        ],
+                      );
+                    },
                   ),
                 ],
               ),
@@ -924,6 +945,8 @@ class _LastRideCard extends StatelessWidget {
             ar
                 ? '${ride.effectiveFare.toStringAsFixed(2)} ج.م${ride.finalFare != null ? ' (نهائي)' : ''} • الاستلام ${ride.pickupKm.toStringAsFixed(1)} كم • الرحلة ${ride.tripKm.toStringAsFixed(1)} كم'
                 : '${ride.effectiveFare.toStringAsFixed(2)} EGP${ride.finalFare != null ? ' (final)' : ''} • Pickup ${ride.pickupKm.toStringAsFixed(1)} km • Trip ${ride.tripKm.toStringAsFixed(1)} km',
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(color: Color(0xFFB8C7D6)),
           ),
         ],

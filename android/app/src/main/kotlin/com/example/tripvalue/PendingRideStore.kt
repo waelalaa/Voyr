@@ -35,7 +35,14 @@ object PendingRideStore {
 
     @Synchronized
     fun update(ride: PendingRide) {
+        if (AcceptedRideStore.snapshot() != null) return
+        val created = pending == null
         pending = ride
+        if (created) {
+            RideHistoryWorkflow.logPendingRideCreated(ride)
+        } else {
+            RideHistoryWorkflow.logPendingRideUpdated(ride)
+        }
     }
 
     @Synchronized
@@ -51,7 +58,10 @@ object PendingRideStore {
     fun hasFresh(): Boolean {
         val ride = pending ?: return false
         val fresh = System.currentTimeMillis() - ride.detectedAt <= MAX_AGE_MS
-        if (!fresh) pending = null
+        if (!fresh) {
+            RideHistoryWorkflow.logExpired("pending_ttl", ride)
+            pending = null
+        }
         return fresh
     }
 
@@ -62,7 +72,66 @@ object PendingRideStore {
     }
 
     @Synchronized
-    fun discard() {
+    fun discardSilently() {
         pending = null
+    }
+
+    @Synchronized
+    fun discard(reason: String = "deleted") {
+        val ride = pending
+        if (ride != null) {
+            when (RideHistoryWorkflow.clearReasonToState(reason)) {
+                PendingRideState.EXPIRED ->
+                    RideHistoryWorkflow.logExpired(reason, ride)
+                PendingRideState.CANCELLED ->
+                    RideHistoryWorkflow.logDeleted(reason, ride)
+                else ->
+                    RideHistoryWorkflow.logDismissed(reason, ride)
+            }
+        }
+        pending = null
+    }
+}
+
+/**
+ * Keeps the exact values that were presented to the driver.
+ *
+ * Accessibility is useful for detecting actions, but its flattened text can
+ * omit pickup distance or pick a nearby number. It must therefore never
+ * replace the OCR values after the decision overlay has been shown.
+ */
+object PresentedRideStore {
+    private const val MAX_AGE_MS = 60_000L
+    private var presented: PendingRide? = null
+
+    @Synchronized
+    fun update(ride: PendingRide) {
+        if (AcceptedRideStore.snapshot() != null) return
+        presented = ride
+    }
+
+    @Synchronized
+    fun snapshotFresh(): PendingRide? {
+        val ride = presented ?: return null
+        if (System.currentTimeMillis() - ride.detectedAt > MAX_AGE_MS) {
+            presented = null
+            return null
+        }
+        return ride
+    }
+
+    @Synchronized
+    fun snapshotMatching(candidate: PendingRide?): PendingRide? {
+        val ride = snapshotFresh() ?: return null
+        if (candidate == null) return ride
+        val sameCard =
+            kotlin.math.abs(ride.fare - candidate.fare) <= 0.05 &&
+                kotlin.math.abs(ride.trip - candidate.trip) <= 0.25
+        return ride.takeIf { sameCard }
+    }
+
+    @Synchronized
+    fun discard() {
+        presented = null
     }
 }

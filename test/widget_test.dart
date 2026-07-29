@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -20,6 +22,31 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
+  test('Dashboard ignores confirm-like reasons without explicit flag', () {
+    expect(
+      DashboardScreen.shouldPersistRideEvent({
+        'fare': 100,
+        'pickup': 2,
+        'trip': 8,
+        'decisionReason': 'screen_confirmed',
+      }),
+      isFalse,
+    );
+  });
+
+  test('Dashboard rejects legacy auto-save reasons even with explicit flag', () {
+    expect(
+      DashboardScreen.shouldPersistRideEvent({
+        'fare': 100,
+        'pickup': 2,
+        'trip': 8,
+        'isExplicitDecision': true,
+        'decisionReason': 'accessibility_trip_screen_confirmed',
+      }),
+      isFalse,
+    );
+  });
+
   test('Dashboard only persists explicitly confirmed ride events', () {
     expect(
       DashboardScreen.shouldPersistRideEvent({
@@ -27,8 +54,30 @@ void main() {
         'pickup': 2,
         'trip': 8,
         'isExplicitDecision': true,
+        'decisionReason': 'explicit_accept_control',
       }),
       isTrue,
+    );
+
+    expect(
+      DashboardScreen.shouldPersistRideEvent({
+        'fare': 100,
+        'pickup': 2,
+        'trip': 8,
+        'isExplicitDecision': true,
+        'decisionReason': 'screen_confirmed',
+      }),
+      isTrue,
+    );
+
+    expect(
+      DashboardScreen.shouldPersistRideEvent({
+        'fare': 100,
+        'pickup': 2,
+        'trip': 8,
+        'isExplicitDecision': true,
+      }),
+      isFalse,
     );
 
     expect(
@@ -67,7 +116,7 @@ void main() {
 
   test('History only loads explicitly confirmed rides', () async {
     SharedPreferences.setMockInitialValues({});
-    final store = RideHistoryStore();
+    final store = RideHistoryStore(userId: 'test-user');
 
     await store.add(Ride(
       fare: 100,
@@ -95,7 +144,7 @@ void main() {
 
   test('Native ride event is persisted only once across recovery', () async {
     SharedPreferences.setMockInitialValues({});
-    final store = RideHistoryStore();
+    final store = RideHistoryStore(userId: 'test-user');
     final acceptedAt = DateTime(2026, 7, 12, 9, 15);
     final ride = Ride(
       fare: 120,
@@ -115,6 +164,60 @@ void main() {
     expect(rides, hasLength(1));
     expect(rides.single.sourceEventId, 'accepted-event-1');
     expect(rides.single.createdAt, acceptedAt);
+  });
+
+  test('Ride history is isolated between account scopes', () async {
+    SharedPreferences.setMockInitialValues({});
+    final accountA = RideHistoryStore(userId: 'account-a');
+    final accountB = RideHistoryStore(userId: 'account-b');
+
+    await accountA.add(Ride(
+      fare: 120,
+      pickupKm: 2,
+      tripKm: 10,
+      rate: 10,
+      isGood: true,
+      createdAt: DateTime(2026, 7, 12, 9),
+      isExplicitDecision: true,
+    ));
+    expect((await accountB.load()), isEmpty);
+
+    await accountB.add(Ride(
+      fare: 80,
+      pickupKm: 1,
+      tripKm: 7,
+      rate: 10,
+      isGood: true,
+      createdAt: DateTime(2026, 7, 12, 10),
+      isExplicitDecision: true,
+    ));
+    expect((await accountA.load()).map((ride) => ride.fare), [120]);
+    expect((await accountB.load()).map((ride) => ride.fare), [80]);
+  });
+
+  test('Legacy history migrates explicitly without deleting legacy data', () async {
+    final legacyRide = Ride(
+      fare: 100,
+      pickupKm: 2,
+      tripKm: 8,
+      rate: 10,
+      isGood: true,
+      createdAt: DateTime(2026, 7, 11, 9),
+      isExplicitDecision: true,
+    );
+    SharedPreferences.setMockInitialValues({
+      'tripvalue_rides_v2': [jsonEncode(legacyRide.toJson())],
+    });
+    final accountA = RideHistoryStore(userId: 'account-a');
+    final accountB = RideHistoryStore(userId: 'account-b');
+
+    expect(await accountA.migrateLegacyToCurrentUser(), isTrue);
+    expect((await accountA.load()).single.fare, 100);
+    expect(await accountB.load(), isEmpty);
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getStringList('tripvalue_rides_v2'), hasLength(1));
+    expect(await accountA.migrateLegacyToCurrentUser(), isFalse);
   });
 
   test('History CSV exports the selected day with its bonus', () {
@@ -155,7 +258,7 @@ void main() {
 
   test('Clearing history removes rides and daily bonuses', () async {
     SharedPreferences.setMockInitialValues({});
-    final store = RideHistoryStore();
+    final store = RideHistoryStore(userId: 'test-user');
     await store.add(Ride(
       fare: 100,
       pickupKm: 2,
@@ -222,18 +325,21 @@ void main() {
   testWidgets('History screen reloads when a new ride is added',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
-    final store = RideHistoryStore();
+    final store = RideHistoryStore(userId: 'test-user');
+    final today = DateTime.now();
     await store.add(Ride(
       fare: 100,
       pickupKm: 2,
       tripKm: 8,
       rate: 10,
       isGood: true,
-      createdAt: DateTime(2026, 6, 29, 12),
+      createdAt: DateTime(today.year, today.month, today.day, 12),
       isExplicitDecision: true,
     ));
 
-    await tester.pumpWidget(const MaterialApp(home: HistoryScreen()));
+    await tester.pumpWidget(
+      MaterialApp(home: HistoryScreen(historyStore: store)),
+    );
     await tester.pumpAndSettle();
 
     final historyState = tester.state(find.byType(HistoryScreen)) as dynamic;
@@ -245,7 +351,7 @@ void main() {
       tripKm: 7,
       rate: 8,
       isGood: false,
-      createdAt: DateTime(2026, 6, 29, 13),
+      createdAt: DateTime(today.year, today.month, today.day, 13),
       isExplicitDecision: true,
     ));
     await tester.pumpAndSettle();
@@ -255,7 +361,7 @@ void main() {
 
   testWidgets('History screen reloads when the app resumes', (tester) async {
     SharedPreferences.setMockInitialValues({});
-    final store = RideHistoryStore();
+    final store = RideHistoryStore(userId: 'test-user');
     await store.add(Ride(
       fare: 100,
       pickupKm: 2,
@@ -266,7 +372,9 @@ void main() {
       isExplicitDecision: true,
     ));
 
-    await tester.pumpWidget(const MaterialApp(home: HistoryScreen()));
+    await tester.pumpWidget(
+      MaterialApp(home: HistoryScreen(historyStore: store)),
+    );
     await tester.pumpAndSettle();
 
     final historyState = tester.state(find.byType(HistoryScreen)) as dynamic;
@@ -297,14 +405,15 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     SharedPreferences.setMockInitialValues({});
-    final store = RideHistoryStore();
+    final store = RideHistoryStore(userId: 'test-user');
+    final today = DateTime.now();
     await store.add(Ride(
       fare: 100,
       pickupKm: 2,
       tripKm: 8,
       rate: 10,
       isGood: true,
-      createdAt: DateTime(2026, 6, 29, 12),
+      createdAt: DateTime(today.year, today.month, today.day, 12),
     ));
     await store.add(Ride(
       fare: 50,
@@ -312,16 +421,25 @@ void main() {
       tripKm: 7,
       rate: 5,
       isGood: false,
-      createdAt: DateTime(2026, 6, 29, 13),
+      createdAt: DateTime(today.year, today.month, today.day, 13),
       isExplicitDecision: true,
     ));
 
-    await tester.pumpWidget(const MaterialApp(home: HistoryScreen()));
+    await tester.pumpWidget(
+      MaterialApp(home: HistoryScreen(historyStore: store)),
+    );
     await tester.pumpAndSettle();
 
     expect(find.text('Performance'), findsOneWidget);
     expect(find.text('0%'), findsOneWidget);
 
+    await tester.drag(find.byType(ListView).first, const Offset(0, -600));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Trend'),
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
     await tester.tap(find.text('Trend'));
     await tester.pumpAndSettle();
     expect(find.text('Last 1 rides'), findsOneWidget);
@@ -360,7 +478,7 @@ void main() {
 
   test('Final fare persists and keeps the acceptance decision', () async {
     SharedPreferences.setMockInitialValues({});
-    final store = RideHistoryStore();
+    final store = RideHistoryStore(userId: 'test-user');
     final ride = Ride(
       fare: 100,
       pickupKm: 2,
