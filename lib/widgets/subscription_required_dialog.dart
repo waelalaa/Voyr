@@ -33,19 +33,19 @@ class _SubscriptionRequiredDialogState
     switch (widget.entitlement.status.toLowerCase()) {
       case 'expired':
         return _ar
-            ? 'Ø§Ù†ØªÙ‡Ù‰ Ø§Ø´ØªØ±Ø§ÙƒÙƒ. ÙŠØ¬Ø¨ ÙˆØ¬ÙˆØ¯ Ø§Ø´ØªØ±Ø§Ùƒ ÙØ¹Ø§Ù„ Ù„Ù…ØªØ§Ø¨Ø¹Ø© Ø§Ø³ØªØ®Ø¯Ø§Ù… TripValue.'
+            ? 'انتهى اشتراكك. يجب وجود اشتراك فعال لمتابعة استخدام TripValue.'
             : 'Your subscription has expired. An active subscription is required to continue using TripValue.';
       case 'suspended':
         return _ar
-            ? 'Ø­Ø³Ø§Ø¨Ùƒ Ù…ÙˆÙ‚ÙˆÙ Ø­Ø§Ù„ÙŠÙ‹Ø§. ÙŠØ±Ø¬Ù‰ Ø§Ù„ØªÙˆØ§ØµÙ„ Ù…Ø¹ Ø§Ù„Ø¯Ø¹Ù….'
+            ? 'حسابك موقوف حاليًا. يرجى التواصل مع الدعم.'
             : 'Your account is currently suspended. Please contact support.';
       case 'revoked':
         return _ar
-            ? 'ØªÙ… Ø¥Ù„ØºØ§Ø¡ ØµÙ„Ø§Ø­ÙŠØ© Ù‡Ø°Ø§ Ø§Ù„Ø­Ø³Ø§Ø¨. ÙŠØ±Ø¬Ù‰ Ø§Ù„ØªÙˆØ§ØµÙ„ Ù…Ø¹ Ø§Ù„Ø¯Ø¹Ù….'
+            ? 'تم إلغاء صلاحية هذا الحساب. يرجى التواصل مع الدعم.'
             : 'Access to this account has been revoked. Please contact support.';
       default:
         return _ar
-            ? 'ÙŠØ¬Ø¨ ÙˆØ¬ÙˆØ¯ Ø§Ø´ØªØ±Ø§Ùƒ ÙØ¹Ø§Ù„ Ù„Ù…ØªØ§Ø¨Ø¹Ø© Ø§Ø³ØªØ®Ø¯Ø§Ù… TripValue.'
+            ? 'يجب وجود اشتراك فعال لمتابعة استخدام TripValue.'
             : 'An active subscription is required to continue using TripValue.';
     }
   }
@@ -83,7 +83,7 @@ class _SubscriptionRequiredDialogState
         child: AlertDialog(
           icon: Icon(Icons.lock_rounded, color: scheme.primary, size: 36),
           title: Text(
-              _ar ? 'Ø§Ù„Ø§Ø´ØªØ±Ø§Ùƒ Ù…Ø·Ù„ÙˆØ¨' : 'Subscription Required'),
+              _ar ? 'الاشتراك مطلوب' : 'Subscription Required'),
           content: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 420),
             child: SingleChildScrollView(
@@ -93,14 +93,14 @@ class _SubscriptionRequiredDialogState
                 children: [
                   Text(_message),
                   const SizedBox(height: 18),
-                  _Detail(label: _ar ? 'Ø§Ù„Ø®Ø·Ø©' : 'Plan', value: plan),
+                  _Detail(label: _ar ? 'الخطة' : 'Plan', value: plan),
                   _Detail(
-                    label: _ar ? 'Ø§Ù„Ø­Ø§Ù„Ø©' : 'Status',
+                    label: _ar ? 'الحالة' : 'Status',
                     value: entitlement.status,
                   ),
                   if (!entitlement.isLifetime && expiry != null)
                     _Detail(
-                      label: _ar ? 'ØªØ§Ø±ÙŠØ® Ø§Ù„Ø§Ù†ØªÙ‡Ø§Ø¡' : 'Expires',
+                      label: _ar ? 'تاريخ الانتهاء' : 'Expires',
                       value:
                           '${expiry.day.toString().padLeft(2, '0')}/${expiry.month.toString().padLeft(2, '0')}/${expiry.year}',
                     ),
@@ -109,34 +109,46 @@ class _SubscriptionRequiredDialogState
             ),
           ),
           actions: [
-            TextButton(
-              onPressed: _cancelBusy || _subscribeBusy ? null : _cancel,
-              child: _cancelBusy
-                  ? const SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Text(_ar ? 'Ø¥Ù„ØºØ§Ø¡' : 'Cancel'),
-            ),
-            if (widget.onEnterActivationCode != null)
-              TextButton(
-                onPressed: _cancelBusy || _subscribeBusy
-                    ? null
-                    : widget.onEnterActivationCode,
-                child: Text(
-                  _ar
-                      ? 'Ø¥Ø¯Ø®Ø§Ù„ ÙƒÙˆØ¯ Ø§Ù„ØªÙØ¹ÙŠÙ„'
-                      : 'Enter Activation Code',
-                ),
+            SizedBox(
+              width: double.maxFinite,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  FilledButton(
+                    onPressed:
+                        _cancelBusy || _subscribeBusy ? null : _subscribe,
+                    child: _subscribeBusy
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Text(_ar ? 'الاشتراك' : 'Subscribe'),
+                  ),
+                  if (widget.onEnterActivationCode != null) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: _cancelBusy || _subscribeBusy
+                          ? null
+                          : widget.onEnterActivationCode,
+                      child: Text(
+                        _ar
+                            ? 'إدخال كود التفعيل'
+                            : 'Enter Activation Code',
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 4),
+                  TextButton(
+                    onPressed: _cancelBusy || _subscribeBusy ? null : _cancel,
+                    child: _cancelBusy
+                        ? const SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Text(_ar ? 'إلغاء' : 'Cancel'),
+                  ),
+                ],
               ),
-            FilledButton(
-              onPressed: _cancelBusy || _subscribeBusy ? null : _subscribe,
-              child: _subscribeBusy
-                  ? const SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Text(_ar ? 'Ø§Ù„Ø§Ø´ØªØ±Ø§Ùƒ' : 'Subscribe'),
             ),
           ],
         ),

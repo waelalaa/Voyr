@@ -58,7 +58,7 @@ class UserEntitlement {
   String get displayPlanNameEn {
     if (planNameEn?.trim().isNotEmpty ?? false) return planNameEn!.trim();
     if (isLifetime) return 'Lifetime License';
-    if (isTrial) return '14-Day Free Trial';
+    if (isTrial) return '7-Day Free Trial';
     if (billingPeriod == 'monthly') return 'Monthly Subscription';
     if (billingPeriod == 'yearly') return 'Yearly Subscription';
     return 'TripValue Account';
@@ -66,11 +66,11 @@ class UserEntitlement {
 
   String get displayPlanNameAr {
     if (planNameAr?.trim().isNotEmpty ?? false) return planNameAr!.trim();
-    if (isLifetime) return 'ØªØ±Ø®ÙŠØµ Ø¯Ø§Ø¦Ù…';
-    if (isTrial) return 'ØªØ¬Ø±Ø¨Ø© Ù…Ø¬Ø§Ù†ÙŠØ© Ù„Ù…Ø¯Ø© 14 ÙŠÙˆÙ…';
-    if (billingPeriod == 'monthly') return 'Ø§Ø´ØªØ±Ø§Ùƒ Ø´Ù‡Ø±ÙŠ';
-    if (billingPeriod == 'yearly') return 'Ø§Ø´ØªØ±Ø§Ùƒ Ø³Ù†ÙˆÙŠ';
-    return 'Ø­Ø³Ø§Ø¨ TripValue';
+    if (isLifetime) return 'ترخيص دائم';
+    if (isTrial) return 'تجربة مجانية 7 أيام';
+    if (billingPeriod == 'monthly') return 'اشتراك شهري';
+    if (billingPeriod == 'yearly') return 'اشتراك سنوي';
+    return 'حساب TripValue';
   }
 
   static bool _toBool(dynamic value) {

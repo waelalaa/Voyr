@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tripvalue/models/user_entitlement.dart';
 import 'package:tripvalue/screens/subscription_guard_screen.dart';
+import 'package:tripvalue/screens/subscription_plans_screen.dart';
 
 UserEntitlement _entitlement({
   required bool hasAccess,
@@ -77,20 +78,21 @@ void main() {
     expect(find.text('GUARDED LOGIN'), findsOneWidget);
   });
 
-  testWidgets('Subscribe keeps the user blocked and shows coming soon',
-      (tester) async {
+  testWidgets(
+  'Subscribe opens subscription plans screen',
+  (tester) async {
     await tester.pumpWidget(
       _app(loader: () async => _entitlement(hasAccess: false)),
     );
+
     await tester.pumpAndSettle();
+
     await tester.tap(find.text('Subscribe'));
-    await tester.pump();
+    await tester.pumpAndSettle();
 
-    expect(find.text('The subscription page is coming soon.'), findsOneWidget);
-    expect(find.text('Subscription Required'), findsOneWidget);
-    expect(find.text('GUARDED DASHBOARD'), findsNothing);
-  });
-
+    expect(find.byType(SubscriptionPlansScreen), findsOneWidget);
+  },
+);
   testWidgets('RPC error displays Retry and Logout', (tester) async {
     await tester.pumpWidget(
       _app(loader: () async => throw Exception('network unavailable')),

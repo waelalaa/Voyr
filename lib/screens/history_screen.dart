@@ -15,14 +15,16 @@ import '../widgets/tv_card.dart';
 import 'trip_analyzer_screen.dart';
 
 class HistoryScreen extends StatefulWidget {
-  const HistoryScreen({super.key});
+  const HistoryScreen({this.historyStore, super.key});
+
+  final RideHistoryStore? historyStore;
   @override
   State<HistoryScreen> createState() => _HistoryScreenState();
 }
 
 class _HistoryScreenState extends State<HistoryScreen>
     with WidgetsBindingObserver {
-  final store = RideHistoryStore();
+  late final RideHistoryStore store;
   late Future<List<Ride>> future = store.load();
   bool clearing = false;
   bool refreshing = false;
@@ -33,6 +35,8 @@ class _HistoryScreenState extends State<HistoryScreen>
   @override
   void initState() {
     super.initState();
+    store = widget.historyStore ?? RideHistoryStore();
+    selectedDay = dayOnly(DateTime.now());
     WidgetsBinding.instance.addObserver(this);
     languageController.addListener(_onLanguageChanged);
     store.changeNotifier.addListener(_onStoreChanged);
@@ -700,44 +704,50 @@ class _HistoryScreenState extends State<HistoryScreen>
                     TvCard(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 14, vertical: 12),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.card_giftcard_rounded,
-                            color: bonus > 0
-                                ? Colors.amberAccent
-                                : const Color(0xFF91A4B7),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  ar ? 'بونص اليوم' : 'Daily bonus',
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w900),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  selectedDay == null
-                                      ? (ar
-                                          ? 'إجمالي بونص كل الأيام: ${bonus.toStringAsFixed(0)} ج.م'
-                                          : 'All-days bonus total: ${bonus.toStringAsFixed(0)} EGP')
-                                      : (bonus > 0
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final narrow = constraints.maxWidth < 340;
+                          final bonusDetails = Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                Icons.card_giftcard_rounded,
+                                color: bonus > 0
+                                    ? Colors.amberAccent
+                                    : const Color(0xFF91A4B7),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      ar ? 'بونص اليوم' : 'Daily bonus',
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w900),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      selectedDay == null
                                           ? (ar
-                                              ? '+ ${bonus.toStringAsFixed(0)} ج.م مضاف للإيراد'
-                                              : '+ ${bonus.toStringAsFixed(0)} EGP added to revenue')
-                                          : (ar
-                                              ? 'لا يوجد بونص لهذا اليوم'
-                                              : 'No bonus for this day')),
-                                  style:
-                                      const TextStyle(color: Color(0xFF91A4B7)),
+                                              ? 'إجمالي بونص كل الأيام: ${bonus.toStringAsFixed(0)} ج.م'
+                                              : 'All-days bonus total: ${bonus.toStringAsFixed(0)} EGP')
+                                          : (bonus > 0
+                                              ? (ar
+                                                  ? '+ ${bonus.toStringAsFixed(0)} ج.م مضاف للإيراد'
+                                                  : '+ ${bonus.toStringAsFixed(0)} EGP added to revenue')
+                                              : (ar
+                                                  ? 'لا يوجد بونص لهذا اليوم'
+                                                  : 'No bonus for this day')),
+                                      style: const TextStyle(
+                                          color: Color(0xFF91A4B7)),
+                                    ),
+                                  ],
                                 ),
-                              ],
-                            ),
-                          ),
-                          FilledButton.tonalIcon(
+                              ),
+                            ],
+                          );
+                          final editButton = FilledButton.tonalIcon(
                             onPressed: selectedDay == null
                                 ? null
                                 : () => editDailyBonus(selectedDay!),
@@ -745,8 +755,27 @@ class _HistoryScreenState extends State<HistoryScreen>
                             label: Text(selectedDay == null
                                 ? (ar ? 'اختر يوم' : 'Pick day')
                                 : (ar ? 'تعديل' : 'Edit')),
-                          ),
-                        ],
+                          );
+                          if (narrow) {
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                bonusDetails,
+                                const SizedBox(height: 10),
+                                Align(
+                                  alignment: AlignmentDirectional.centerEnd,
+                                  child: editButton,
+                                ),
+                              ],
+                            );
+                          }
+                          return Row(
+                            children: [
+                              Expanded(child: bonusDetails),
+                              editButton,
+                            ],
+                          );
+                        },
                       ),
                     ),
                   ],
@@ -1351,6 +1380,8 @@ class _RideItem extends StatelessWidget {
               : (ar
                   ? 'العرض: ${ride.fare.toStringAsFixed(2)} ج.م'
                   : 'Offer: ${ride.fare.toStringAsFixed(2)} EGP'),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontWeight: FontWeight.w900),
         ),
         if (ride.finalFare != null) ...[
@@ -1359,6 +1390,8 @@ class _RideItem extends StatelessWidget {
             ar
                 ? 'النهائي: ${ride.finalFare!.toStringAsFixed(2)} ج.م | ${ride.effectiveRate.toStringAsFixed(2)} ج.م/كم'
                 : 'Final: ${ride.finalFare!.toStringAsFixed(2)} EGP | ${ride.effectiveRate.toStringAsFixed(2)} EGP/km',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(
               color: Colors.amberAccent,
               fontWeight: FontWeight.w800,

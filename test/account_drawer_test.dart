@@ -10,6 +10,7 @@ Widget _testApp({
   Future<void> Function()? onPickAvatar,
   UserProfile? profile,
   bool isAvatarUploading = false,
+  String? accountEmail = 'driver@example.com',
 }) {
   return MaterialApp(
     theme: ThemeData.dark(useMaterial3: true),
@@ -17,7 +18,7 @@ Widget _testApp({
       body: AccountDrawer(
         entitlement: entitlement,
         isLoading: false,
-        accountEmail: 'driver@example.com',
+        accountEmail: accountEmail,
         profile: profile,
         isAvatarUploading: isAvatarUploading,
         onPickAvatar: onPickAvatar ?? () async {},
@@ -37,13 +38,15 @@ void main() {
     expect(find.text('Unable to load account status.'), findsOneWidget);
   });
 
-  testWidgets('Drawer shows profile name, initials, email, and Home',
+  testWidgets('Drawer shows profile data, Home, then account Dashboard',
       (tester) async {
     await tester.pumpWidget(
       _testApp(
+        accountEmail: null,
         profile: const UserProfile(
           id: 'user-1',
           fullName: 'Wael Alaa',
+          username: 'waelalaa',
           email: 'driver@example.com',
           preferredLanguage: 'en',
         ),
@@ -51,11 +54,34 @@ void main() {
     );
 
     expect(find.text('Wael Alaa'), findsOneWidget);
+    expect(find.text('@waelalaa'), findsOneWidget);
     expect(find.text('WA'), findsOneWidget);
     expect(find.text('driver@example.com'), findsOneWidget);
     expect(find.text('Home'), findsOneWidget);
-    expect(find.text('Dashboard'), findsNothing);
+    expect(find.text('Dashboard'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Home')).dy,
+      lessThan(tester.getTopLeft(find.text('Dashboard')).dy),
+    );
     expect(find.text('TripValue'), findsNothing);
+  });
+
+  testWidgets('Drawer hides username row for legacy profiles', (tester) async {
+    await tester.pumpWidget(
+      _testApp(
+        accountEmail: null,
+        profile: const UserProfile(
+          id: 'legacy-user',
+          fullName: 'Legacy Driver',
+          email: 'legacy@example.com',
+          preferredLanguage: 'en',
+        ),
+      ),
+    );
+
+    expect(find.text('Legacy Driver'), findsOneWidget);
+    expect(find.textContaining('@legacy'), findsNothing);
+    expect(find.text('legacy@example.com'), findsOneWidget);
   });
 
   testWidgets('Avatar tap invokes upload callback once', (tester) async {
@@ -115,7 +141,7 @@ void main() {
       ),
     );
 
-    expect(find.text('14-Day Free Trial'), findsOneWidget);
+    expect(find.text('7-Day Free Trial'), findsOneWidget);
     expect(find.text('12 days remaining'), findsOneWidget);
   });
 
@@ -125,6 +151,8 @@ void main() {
       _testApp(onLogout: () async => logoutCalled = true),
     );
 
+    await tester.drag(find.byType(ListView), const Offset(0, -320));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Logout'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, 'Logout'));

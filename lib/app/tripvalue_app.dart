@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import '../core/language_controller.dart';
+import '../screens/account_dashboard_screen.dart';
 import '../screens/diagnostics_screen.dart';
 import '../screens/history_screen.dart';
 import '../screens/settings_screen.dart';
@@ -11,6 +12,8 @@ import '../screens/auth/login_screen.dart';
 import '../screens/auth/register_screen.dart';
 import '../screens/auth/reset_password_screen.dart';
 import '../services/deep_link_service.dart';
+import '../screens/admin/admin_payment_requests_screen.dart';
+import 'package:tripvalue/app/screens/admin_screen.dart';
 
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -77,6 +80,7 @@ class _TripValueAppState extends State<TripValueApp> {
         ),
         home: const SplashScreen(),
         routes: {
+          '/account-dashboard': (_) => const AccountDashboardScreen(),
           '/history': (_) => const HistoryScreen(),
           '/settings': (_) => const SettingsScreen(),
           '/diagnostics': (_) => const DiagnosticsScreen(),
@@ -85,6 +89,8 @@ class _TripValueAppState extends State<TripValueApp> {
           '/forgot-password': (_) => const ForgotPasswordScreen(),
           '/reset-password': (_) => const ResetPasswordScreen(),
           '/subscription-guard': (_) => const SubscriptionGuardScreen(),
+          '/admin/payment-requests': (_) => const AdminPaymentRequestsScreen(),
+          '/admin': (context) => const AdminScreen(),
         },
       ),
     );

@@ -12,13 +12,17 @@ import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.tripvalue.detection.AccessibilityParser
 import java.util.ArrayDeque
 import kotlin.math.max
 
 class MyAccessibilityService : AccessibilityService() {
     private data class PendingDecision(
         val token: Long,
-        val ride: PendingRide
+        val ride: PendingRide,
+        val acceptedTripWasAlreadyActive: Boolean,
+        val userInitiatedAccept: Boolean,
+        val createdAtMs: Long
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -33,8 +37,18 @@ class MyAccessibilityService : AccessibilityService() {
     private var accessibilityOfferRide: PendingRide? = null
     private var accessibilityOfferObservedAt = 0L
     private var accessibilityOfferKey = ""
+    private var accessibilityOfferWasOverActiveTrip = false
+    private var stableScreenWasAcceptedTrip = false
     private var recentlyGoneRide: PendingRide? = null
     private var recentlyGoneAtMs = 0L
+    private var lastAcceptLikeClickAtMs = 0L
+    private var nonClickRefreshQueued = false
+    private var lastNonClickRefreshAtMs = 0L
+    private val nonClickRefreshRunnable = Runnable {
+        nonClickRefreshQueued = false
+        lastNonClickRefreshAtMs = android.os.SystemClock.elapsedRealtime()
+        processNonClickUberScreen()
+    }
     private val overlayShownReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != ACTION_DECISION_OVERLAY_SHOWN) return
@@ -128,32 +142,45 @@ class MyAccessibilityService : AccessibilityService() {
         activeInstance = this
 
         if (event.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            // Non-click events are useful for confirming the screen Uber moved
-            // to, but may require walking the full accessibility tree.
-            val screenText = readActiveWindowText()
-            latestUberScreenText = screenText
-            cacheAccessibilityOffer(screenText)
-            confirmPendingDecisionFromCurrentScreen("accessibility_event")
-            confirmRecentAccessibilityOffer(screenText)
-            if (
-                !OcrCaptureService.isDecisionOverlayVisible() &&
-                isUberHomeScreen(screenText) &&
-                !isOfferScreen(screenText) &&
-                !isReservationScreen(screenText) &&
-                freshAccessibilityOffer() != null
-            ) {
-                clearAccessibilityOffer(discardPendingRide = true)
+            // Uber can emit hundreds of content-change events for one live map
+            // frame. Walking the whole node tree for every event blocks the
+            // main looper (and therefore delays the overlay). Coalesce only
+            // those duplicate non-click events; click decisions stay immediate.
+            if (!nonClickRefreshQueued) {
+                nonClickRefreshQueued = true
+                val elapsed = android.os.SystemClock.elapsedRealtime() - lastNonClickRefreshAtMs
+                val delayMs = (60L - elapsed).coerceAtLeast(0L)
+                mainHandler.postDelayed(nonClickRefreshRunnable, delayMs)
             }
             return
         }
 
         val className = event.className?.toString().orEmpty()
-        val hadPendingRide = PendingRideStore.hasFresh()
+        val hadPendingRide = PendingRideStore.hasFresh() || pendingDecision != null
         val overlayWasVisible = OcrCaptureService.isDecisionOverlayVisible()
+        // Preserve the exact values shown before the immediate hide path can
+        // remove the overlay and before Accessibility reparses the new screen.
+        val presentedRideAtClick = if (overlayWasVisible) {
+            PresentedRideStore.snapshotFresh() ?: PendingRideStore.snapshotFresh()
+        } else null
         val quickEventText = event.text
             ?.joinToString(" ") { it?.toString().orEmpty() }
             .orEmpty()
             .trim()
+        val quickBounds = resolveEventBounds(event.source)
+        val quickBlankAccept = isLikelyEmptyAcceptButton(
+            text = quickEventText,
+            className = className,
+            bounds = quickBounds,
+            hasPendingRide = hadPendingRide,
+            offerContextConfirmed = overlayWasVisible || pendingDecision != null
+        )
+        val quickBlankReject = isLikelyEmptyRejectButton(
+            text = quickEventText,
+            className = className,
+            bounds = quickBounds,
+            hasPendingRide = hadPendingRide
+        )
         // Uber reports opening a reservation from its list as a FrameLayout
         // click whose text contains the entire booking. That is navigation to
         // the card, not Accept/X, and must not suppress the overlay before OCR
@@ -180,11 +207,13 @@ class MyAccessibilityService : AccessibilityService() {
         if (
             isPotentialOfferControl(className) &&
             !isWholeReservationCardClick &&
-            (quickEventText.isBlank() ||
-                isAcceptAction(quickEventText) ||
+            (isAcceptAction(quickEventText) ||
                 isRejectAction(quickEventText) ||
                 isReservationAcceptAction(quickEventText) ||
-                isReservationBackAction(quickEventText)) &&
+                isReservationBackAction(quickEventText) ||
+                isNavigationAction(quickEventText) ||
+                quickBlankAccept ||
+                quickBlankReject) &&
             (hadPendingRide ||
                 OcrCaptureService.isDecisionOverlayVisible() ||
                 OcrCaptureService.wasDecisionOverlayRecentlyShown())
@@ -208,18 +237,23 @@ class MyAccessibilityService : AccessibilityService() {
         cacheAccessibilityOffer(activeScreenText)
         val accessibilityRide = freshAccessibilityOffer()
         val goneRide = freshRecentlyGoneRide()
-        val pendingRide = PendingRideStore.snapshotFresh() ?: accessibilityRide ?: goneRide
+        val exactPresentedRide = accessibilityRide?.let(PresentedRideStore::snapshotMatching)
+        val pendingRide = presentedRideAtClick ?: exactPresentedRide
+            ?: pendingDecision?.ride?.copy()
+            ?: PendingRideStore.snapshotFresh() ?: accessibilityRide ?: goneRide
         val hasPendingRide = pendingRide != null
         val activeOfferScreen = isOfferScreen(activeScreenText)
         val acceptedTripScreen = isAcceptedTripScreen(activeScreenText)
-        val bounds = resolveEventBounds(event.source)
+        val bounds = quickBounds
+        val offerContextConfirmed =
+            overlayWasVisible || activeOfferScreen || acceptedTripScreen ||
+                goneRide != null || accessibilityRide != null || pendingDecision != null
         val likelyEmptyAcceptButton = isLikelyEmptyAcceptButton(
             text = clickedText,
             className = className,
             bounds = bounds,
             hasPendingRide = hasPendingRide,
-            offerContextConfirmed =
-                overlayWasVisible || activeOfferScreen || acceptedTripScreen || goneRide != null
+            offerContextConfirmed = offerContextConfirmed
         )
         val likelyEmptyRejectButton = isLikelyEmptyRejectButton(
             text = clickedText,
@@ -227,6 +261,11 @@ class MyAccessibilityService : AccessibilityService() {
             bounds = bounds,
             hasPendingRide = hasPendingRide
         )
+        val navigationAction =
+            isNavigationAction(clickedText) &&
+                pendingDecision?.let {
+                    android.os.SystemClock.elapsedRealtime() - it.createdAtMs <= 8_000L
+                } == true
         val clickedOfferCard = isOfferCardAction(clickedText, className)
         val ambiguousEmptyOfferAction =
             hasPendingRide &&
@@ -237,7 +276,8 @@ class MyAccessibilityService : AccessibilityService() {
         val reservationBackAction =
             pendingRide?.isReservation == true && isReservationBackAction(clickedText)
         val acceptAction =
-            isAcceptAction(clickedText) || reservationAcceptAction || likelyEmptyAcceptButton
+            isAcceptAction(clickedText) || reservationAcceptAction ||
+                likelyEmptyAcceptButton || navigationAction
         val rejectAction =
             isRejectAction(clickedText) || reservationBackAction || likelyEmptyRejectButton
         val offerDecisionAction =
@@ -292,17 +332,27 @@ class MyAccessibilityService : AccessibilityService() {
         ) {
             cancelPendingDecision()
             clearAccessibilityOffer(discardPendingRide = true)
+            PresentedRideStore.discard()
+            RideSessionManager.finishSession("uber_home")
         }
 
         if (delayedEmptyDecision) {
             OcrCaptureService.dismissDecisionOverlay()
             recentlyGoneRide = null
             recentlyGoneAtMs = 0L
-            beginPendingDecision(goneRide, "card_gone_empty_control")
+            beginPendingDecision(
+                goneRide.copy(),
+                "card_gone_empty_control",
+                userInitiatedAccept = true
+            )
             return
         }
 
         if (!offerDecisionAction && !acceptAction && !rejectAction) return
+
+        if (acceptAction || offerDecisionAction) {
+            lastAcceptLikeClickAtMs = android.os.SystemClock.elapsedRealtime()
+        }
 
         // Both accepting and closing an offer must hide TripValue immediately.
         OcrCaptureService.dismissDecisionOverlay()
@@ -310,6 +360,8 @@ class MyAccessibilityService : AccessibilityService() {
         if (rejectAction) {
             cancelPendingDecision()
             clearAccessibilityOffer(discardPendingRide = true)
+            PresentedRideStore.discard()
+            RideSessionManager.finishSession("reject_action")
             AcceptanceDiagnostics.append(
                 this,
                 "REJECT_MATCHED",
@@ -320,11 +372,13 @@ class MyAccessibilityService : AccessibilityService() {
         }
 
         if (acceptAction && !clickedOfferCard) {
-            val acceptedRide = if (activeOfferScreen) {
-                parseRideFromOfferCard(activeScreenText) ?: parseReservationFromScreen(activeScreenText) ?: pendingRide
-            } else {
-                parseRideFromOfferCard(clickedText) ?: parseReservationFromScreen(clickedText) ?: pendingRide
-            }
+            // Freeze the values shown at click time. Later OCR/Accessibility
+            // updates must not change what gets saved to History.
+            val acceptedRide = (presentedRideAtClick ?: pendingRide)?.copy()
+                ?: parseRideFromOfferCard(activeScreenText)?.copy()
+                ?: parseReservationFromScreen(activeScreenText)?.copy()
+                ?: parseRideFromOfferCard(clickedText)?.copy()
+                ?: parseReservationFromScreen(clickedText)?.copy()
             if (acceptedRide != null) {
                 cancelPendingDecision()
                 clearAccessibilityOffer(discardPendingRide = true)
@@ -337,7 +391,8 @@ class MyAccessibilityService : AccessibilityService() {
 
         val offerText = if (clickedOfferCard) clickedText else activeScreenText
         val ride = if (offerDecisionAction) {
-            parseRideFromOfferCard(offerText) ?: parseReservationFromScreen(offerText) ?: pendingRide
+            pendingRide ?: parseRideFromOfferCard(offerText)
+                ?: parseReservationFromScreen(offerText)
         } else {
             pendingRide
         }
@@ -354,9 +409,38 @@ class MyAccessibilityService : AccessibilityService() {
         // A CardView click can be either Match or X. Never add it immediately.
         // Uber's next screen is the authoritative confirmation.
         beginPendingDecision(
-            ride = ride,
-            reason = if (clickedOfferCard) "offer_card" else "offer_screen_control"
+            ride = ride.copy(),
+            reason = if (clickedOfferCard) "offer_card" else "offer_screen_control",
+            userInitiatedAccept = true
         )
+    }
+
+    private fun processNonClickUberScreen() {
+        val screenText = readActiveWindowText()
+        latestUberScreenText = screenText
+        // Capture the underlying Uber state only while no offer is visible.
+        // Uber keeps stale/hidden trip controls in the accessibility tree of
+        // some offer cards; reading the state from that mixed tree incorrectly
+        // marked ordinary offers as "already on a trip" and later rejected a
+        // genuine acceptance instead of sending it to History.
+        val visibleOffer = hasVisibleOfferCard(screenText) ||
+            isOfferScreen(screenText) ||
+            isReservationScreen(screenText)
+        if (!visibleOffer) {
+            stableScreenWasAcceptedTrip = isAcceptedTripScreen(screenText)
+        }
+        cacheAccessibilityOffer(screenText)
+        confirmPendingDecisionFromCurrentScreen("accessibility_event")
+        confirmRecentAccessibilityOffer(screenText)
+        if (
+            !OcrCaptureService.isDecisionOverlayVisible() &&
+            isUberHomeScreen(screenText) &&
+            !isOfferScreen(screenText) &&
+            !isReservationScreen(screenText) &&
+            freshAccessibilityOffer() != null
+        ) {
+            clearAccessibilityOffer(discardPendingRide = true)
+        }
     }
 
     override fun onInterrupt() = Unit
@@ -369,6 +453,9 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        RideSessionManager.registerAccessibilityClearHook {
+            resetAccessibilityOfferCachesForSession()
+        }
         val filter = IntentFilter(ACTION_DECISION_OVERLAY_SHOWN)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(overlayShownReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -387,25 +474,38 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        RideSessionManager.registerAccessibilityClearHook(null)
         if (activeInstance === this) activeInstance = null
         pendingDecision = null
         watchedOfferRide = null
         clearAccessibilityOffer(discardPendingRide = true)
         mainHandler.removeCallbacks(offerCardWatch)
         mainHandler.removeCallbacks(offerVisibilityCheck)
+        mainHandler.removeCallbacks(nonClickRefreshRunnable)
         mainHandler.removeCallbacksAndMessages(null)
         runCatching { unregisterReceiver(overlayShownReceiver) }
         super.onDestroy()
     }
 
-    private fun beginPendingDecision(ride: PendingRide, reason: String) {
+    private fun beginPendingDecision(
+        ride: PendingRide,
+        reason: String,
+        acceptedTripWasAlreadyActive: Boolean = accessibilityOfferWasOverActiveTrip,
+        userInitiatedAccept: Boolean = true
+    ) {
         cancelPendingDecisionCallbacks()
         decisionToken += 1
-        val decision = PendingDecision(decisionToken, ride)
+        val decision = PendingDecision(
+            token = decisionToken,
+            ride = ride.copy(),
+            acceptedTripWasAlreadyActive = acceptedTripWasAlreadyActive,
+            userInitiatedAccept = userInitiatedAccept,
+            createdAtMs = android.os.SystemClock.elapsedRealtime()
+        )
         pendingDecision = decision
         recentlyGoneRide = null
         recentlyGoneAtMs = 0L
-        PendingRideStore.discard()
+        PendingRideStore.discardSilently()
 
         Log.d(
             TAG,
@@ -450,11 +550,41 @@ class MyAccessibilityService : AccessibilityService() {
             }
     }
 
+    private fun offerStillVisible(screenText: String): Boolean =
+        hasVisibleOfferCard(screenText) ||
+            isOfferScreen(screenText) ||
+            isReservationScreen(screenText)
+
+    private fun screenConfirmsAccept(decision: PendingDecision, screenText: String): Boolean {
+        if (!decision.userInitiatedAccept) {
+            RideHistoryWorkflow.logHistorySaveSkipped(
+                "screen_confirmed",
+                "pending_decision_not_user_initiated"
+            )
+            return false
+        }
+        if (decision.acceptedTripWasAlreadyActive) {
+            RideHistoryWorkflow.logHistorySaveSkipped(
+                "screen_confirmed",
+                "trip_already_active_at_offer"
+            )
+            return false
+        }
+        if (offerStillVisible(screenText)) {
+            RideHistoryWorkflow.logHistorySaveSkipped(
+                "screen_confirmed",
+                "offer_still_visible"
+            )
+            return false
+        }
+        return isAcceptedTripScreen(screenText)
+    }
+
     private fun confirmPendingDecisionFromCurrentScreen(reason: String) {
         val decision = pendingDecision ?: return
         val screenText = readActiveWindowText()
-        if (isAcceptedTripScreen(screenText)) {
-            sendConfirmedRide(decision, reason)
+        if (screenConfirmsAccept(decision, screenText)) {
+            sendConfirmedRide(decision, "screen_confirmed")
         }
     }
 
@@ -463,13 +593,15 @@ class MyAccessibilityService : AccessibilityService() {
         if (decision.token != token) return
 
         val screenText = readActiveWindowText()
-        if (isAcceptedTripScreen(screenText)) {
+        if (screenConfirmsAccept(decision, screenText)) {
             sendConfirmedRide(decision, "screen_confirmed")
             return
         }
 
         if (finalCheck) {
             when {
+                screenConfirmsAccept(decision, screenText) ->
+                    sendConfirmedRide(decision, "screen_confirmed")
                 isUberHomeScreen(screenText) || isOfferScreen(screenText) ->
                     rejectPendingDecision(decision, "home_or_offer_screen")
                 else ->
@@ -482,7 +614,10 @@ class MyAccessibilityService : AccessibilityService() {
         if (pendingDecision?.token != decision.token) return
         cancelPendingDecisionCallbacks()
         pendingDecision = null
-        clearAccessibilityOffer(discardPendingRide = true)
+        clearAccessibilityOffer(discardPendingRide = false)
+        PendingRideStore.discard(reason)
+        PresentedRideStore.discard()
+        RideSessionManager.finishSession(reason)
         OcrCaptureService.dismissDecisionOverlay()
         Log.d(TAG, "REJECT_CONFIRMED reason=$reason")
         AcceptanceDiagnostics.append(
@@ -494,9 +629,35 @@ class MyAccessibilityService : AccessibilityService() {
 
     private fun sendConfirmedRide(decision: PendingDecision, reason: String) {
         if (pendingDecision?.token != decision.token) return
+        val screenText = readActiveWindowText()
+        if (!decision.userInitiatedAccept) {
+            RideHistoryWorkflow.logHistorySaveSkipped(
+                reason,
+                "pending_decision_not_user_initiated"
+            )
+            rejectPendingDecision(decision, "not_user_initiated")
+            return
+        }
+        if (decision.acceptedTripWasAlreadyActive) {
+            RideHistoryWorkflow.logHistorySaveSkipped(
+                reason,
+                "trip_already_active_at_offer"
+            )
+            rejectPendingDecision(decision, "trip_already_active_at_offer")
+            return
+        }
+        if (offerStillVisible(screenText)) {
+            RideHistoryWorkflow.logHistorySaveSkipped(reason, "offer_still_visible")
+            return
+        }
+        if (!isAcceptedTripScreen(screenText)) {
+            RideHistoryWorkflow.logHistorySaveSkipped(reason, "trip_screen_not_confirmed")
+            return
+        }
         cancelPendingDecisionCallbacks()
         pendingDecision = null
-        PendingRideStore.discard()
+        PendingRideStore.discardSilently()
+        PresentedRideStore.discard()
 
         sendRideOnce(decision.ride, reason)
         Log.d(
@@ -507,29 +668,48 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun sendRideOnce(ride: PendingRide, reason: String) {
+        if (!RideHistoryWorkflow.canSaveToHistory(reason)) {
+            RideHistoryWorkflow.logHistorySaveSkipped(reason, "reason_not_allowed")
+            return
+        }
         // A ride reaching History is a second, authoritative close signal.
         OcrCaptureService.dismissDecisionOverlay()
-        clearAccessibilityOffer(discardPendingRide = true)
+        clearAccessibilityOffer(discardPendingRide = false)
+        if (DurableRideEventStore.containsSameRide(this, ride)) {
+            RideHistoryWorkflow.logHistorySaveSkipped(reason, "duplicate_durable_queue")
+            AcceptanceDiagnostics.append(
+                this,
+                "DUPLICATE_IGNORED",
+                "reason=$reason source=durable_queue"
+            )
+            PendingRideStore.discard("duplicate")
+            PresentedRideStore.discard()
+            return
+        }
         val key = "${ride.fare}-${ride.pickup}-${ride.trip}"
         val now = System.currentTimeMillis()
         if (key == lastSentKey && now - lastSentAt < 8_000L) {
+            RideHistoryWorkflow.logHistorySaveSkipped(reason, "duplicate_recent_send")
             AcceptanceDiagnostics.append(this, "DUPLICATE_IGNORED", "reason=$reason key=$key")
             return
         }
 
         lastSentKey = key
         lastSentAt = now
+        AcceptedRideStore.freeze(ride)
+        RideHistoryWorkflow.logRideAccepted(ride, reason)
+        RideSessionManager.updateState(RideSessionState.ACCEPTED, "reason=$reason")
+        RideSessionManager.finishSession("accepted_$reason")
         val event = ride.toEvent().toMutableMap()
-        // This method is reached only by an explicit accept control or after
-        // isAcceptedTripScreen positively confirms Uber moved into a trip.
         event["isExplicitDecision"] = true
         event["decisionReason"] = reason
         event["acceptedAt"] = now
         event["eventId"] = "$now-${ride.fare}-${ride.pickup}-${ride.trip}"
-        // Write first, deliver second. If Flutter is paused or recreated, the
-        // accepted ride remains available until History acknowledges it.
         DurableRideEventStore.enqueue(this, event)
         MainActivity.sendRideData(event)
+        PendingRideStore.discardSilently()
+        PresentedRideStore.discard()
+        RideHistoryWorkflow.logSavedToHistory(ride, reason)
         AcceptanceDiagnostics.append(
             this,
             "RIDE_SENT",
@@ -550,40 +730,67 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun cacheAccessibilityOffer(rawText: String): PendingRide? {
-        val ride = parseRideFromOfferCard(rawText) ?: parseReservationFromScreen(rawText) ?: return null
+        val ride = parseAccessibilityOffer(rawText) ?: return null
         val key = "${ride.fare}-${ride.pickup}-${ride.trip}"
-        val isNewOffer = key != accessibilityOfferKey
+        val isNewOffer = isNewAccessibilityOffer(ride)
 
         if (isNewOffer) {
+            // Wipe previous session caches first, then bind this offer to a
+            // brand-new session before writing PendingRide.
+            RideSessionManager.startNewSession("accessibility_new_offer")
+            AcceptedRideStore.clear()
             // A new ringing card is authoritative. Never let an unresolved
             // action or the 20-second hand-off cache from the previous card
             // supply data to this offer's Accept/X decision.
             cancelPendingDecision()
             recentlyGoneRide = null
             recentlyGoneAtMs = 0L
+            accessibilityOfferWasOverActiveTrip = stableScreenWasAcceptedTrip
+            AcceptanceDiagnostics.append(
+                this,
+                "OFFER_UNDERLYING_STATE",
+                "acceptedTripBeforeOffer=$accessibilityOfferWasOverActiveTrip"
+            )
+            // If fare/trip identify a different card, the old presentation
+            // must not be reused before OCR presents the new one.
+            if (PresentedRideStore.snapshotMatching(ride) == null) {
+                PresentedRideStore.discard()
+                PendingRideStore.discard("new_offer_replaced")
+            }
+            // A genuinely new card replaces any visible overlay. Refresh the
+            // hand-off cache before OCR wakes so compact phones never show
+            // stale pending values from the previous request.
             PendingRideStore.update(ride)
+            accessibilityOfferRide = ride
+            accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
+            accessibilityOfferKey = key
+            RideSessionManager.updateState(
+                RideSessionState.DETECTED,
+                "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
+            )
+            OcrCaptureService.onNewAccessibilityOffer()
             AcceptanceDiagnostics.append(
                 this,
                 "NEW_OFFER_REPLACED_PENDING",
                 "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
             )
-        } else if (!PendingRideStore.hasFresh()) {
-            PendingRideStore.update(ride)
-        }
-
-        accessibilityOfferRide = ride
-        accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
-        if (isNewOffer) {
-            accessibilityOfferKey = key
-            // Wake the slower idle OCR loop once for a genuinely new card.
-            // Repeated accessibility events for the same card must not start
-            // overlapping capture work or compete with Uber's live map.
             OcrCaptureService.requestFastScanBurst()
             AcceptanceDiagnostics.append(
                 this,
                 "ACCESSIBILITY_OFFER_CACHED",
                 "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
             )
+        } else if (
+            !PendingRideStore.hasFresh() ||
+                PresentedRideStore.snapshotMatching(ride) == null
+        ) {
+            // Same card refresh: keep the displayed snapshot while the overlay
+            // is visible so History persists the exact values shown.
+            if (!OcrCaptureService.isDecisionOverlayVisible()) {
+                PendingRideStore.update(ride)
+            }
+            accessibilityOfferRide = ride
+            accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
         }
         return ride
     }
@@ -599,17 +806,60 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun confirmRecentAccessibilityOffer(screenText: String) {
-        if (pendingDecision != null || !isAcceptedTripScreen(screenText)) return
-        val ride = freshAccessibilityOffer() ?: return
-        clearAccessibilityOffer(discardPendingRide = true)
-        sendRideOnce(ride, "accessibility_trip_screen_confirmed")
+        val ride = freshAccessibilityOffer()
+        when {
+            pendingDecision != null ->
+                RideHistoryWorkflow.logHistorySaveSkipped(
+                    "accessibility_trip_screen_confirmed",
+                    "pending_decision_active"
+                )
+            accessibilityOfferWasOverActiveTrip ->
+                RideHistoryWorkflow.logHistorySaveSkipped(
+                    "accessibility_trip_screen_confirmed",
+                    "offer_over_active_trip"
+                )
+            offerStillVisible(screenText) ->
+                RideHistoryWorkflow.logHistorySaveSkipped(
+                    "accessibility_trip_screen_confirmed",
+                    "offer_still_visible ${rideSummary(ride)}"
+                )
+            !isAcceptedTripScreen(screenText) -> Unit
+            ride == null -> Unit
+            else -> {
+                RideHistoryWorkflow.logHistorySaveSkipped(
+                    "accessibility_trip_screen_confirmed",
+                    "legacy_path_blocked fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
+                )
+                clearAccessibilityOffer(discardPendingRide = true)
+            }
+        }
     }
+
+    private fun rideSummary(ride: PendingRide?): String =
+        ride?.let { "fare=${it.fare} pickup=${it.pickup} trip=${it.trip}" }.orEmpty()
 
     private fun clearAccessibilityOffer(discardPendingRide: Boolean) {
         accessibilityOfferRide = null
         accessibilityOfferObservedAt = 0L
         accessibilityOfferKey = ""
-        if (discardPendingRide) PendingRideStore.discard()
+        accessibilityOfferWasOverActiveTrip = false
+        if (discardPendingRide) PendingRideStore.discard("accessibility_cleared")
+    }
+
+    /**
+     * Session-finish hook: wipe offer-specific caches that would poison Ride #2.
+     * Keeps [recentlyGoneRide] / pendingDecision for Accept confirmation.
+     * Does not clear [latestUberScreenText] — callers finishing a session wipe
+     * that separately so startNewSession mid-event does not drop fresh text.
+     */
+    private fun resetAccessibilityOfferCachesForSession() {
+        accessibilityOfferRide = null
+        accessibilityOfferObservedAt = 0L
+        accessibilityOfferKey = ""
+        accessibilityOfferWasOverActiveTrip = false
+        watchedOfferRide = null
+        offerMissingChecks = 0
+        Log.d(TAG, "Accessibility Reset")
     }
 
     private fun rememberRecentlyGoneRide(ride: PendingRide) {
@@ -730,8 +980,14 @@ class MyAccessibilityService : AccessibilityService() {
 
     private fun isOfferScreen(rawText: String): Boolean {
         val text = normalizeForMatch(rawText)
-        return (text.contains("تطابق") || Regex("""\bmatch\b""").containsMatchIn(text)) &&
-            (text.contains("كلم") || text.contains("km") || text.contains("uberx"))
+        val hasDecision =
+            text.contains("تطابق") ||
+                text.contains("تطبيق") ||
+                text.contains("قبول") ||
+                Regex("""\b(match|accept|apply)\b""").containsMatchIn(text)
+        val hasProduct =
+            text.contains("كلم") || text.contains("km") || text.contains("uberx")
+        return hasDecision && hasProduct
     }
 
     private fun hasVisibleOfferCard(rawText: String): Boolean {
@@ -757,9 +1013,12 @@ class MyAccessibilityService : AccessibilityService() {
         if (!className.contains("CardView", ignoreCase = true)) return false
         val normalized = normalizeDigits(text)
         val distances = DISTANCE_REGEX.findAll(normalized).count()
+        val matchText = normalizeForMatch(text)
         return distances >= 2 &&
-            (normalizeForMatch(text).contains("تطابق") ||
-                Regex("""\bmatch\b""").containsMatchIn(text))
+            (matchText.contains("تطابق") ||
+                matchText.contains("تطبيق") ||
+                matchText.contains("قبول") ||
+                Regex("""\b(match|apply|accept)\b""").containsMatchIn(text))
     }
 
     private fun isPotentialOfferControl(className: String): Boolean {
@@ -767,6 +1026,32 @@ class MyAccessibilityService : AccessibilityService() {
             className.contains("CardView", ignoreCase = true) ||
             className == "android.view.View" ||
             className.contains("FrameLayout", ignoreCase = true)
+    }
+
+    private fun isNewAccessibilityOffer(ride: PendingRide): Boolean {
+        val existing = accessibilityOfferRide ?: return true
+        return kotlin.math.abs(ride.fare - existing.fare) > 0.08 ||
+            kotlin.math.abs(ride.pickup - existing.pickup) > 0.20 ||
+            kotlin.math.abs(ride.trip - existing.trip) > 0.20
+    }
+
+    private fun parseAccessibilityOffer(rawText: String): PendingRide? {
+        parseRideFromOfferCard(rawText)?.let { return it }
+        parseReservationFromScreen(rawText)?.let { return it }
+        val parsed = AccessibilityParser.parse(rawText) ?: return null
+        val preferences = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+        val minimumRate = preferences.getLong("flutter.evaluation_min_rate_tenths", 80L) / 10.0
+        val includePickup =
+            preferences.getBoolean("flutter.evaluation_include_pickup", true)
+        val evaluatedDistance = if (includePickup) parsed.pickup + parsed.trip else parsed.trip
+        val rate = parsed.fare / max(0.1, evaluatedDistance)
+        return PendingRide(
+            fare = parsed.fare,
+            pickup = parsed.pickup,
+            trip = parsed.trip,
+            rate = rate,
+            isGood = rate >= minimumRate
+        )
     }
 
     private fun parseRideFromOfferCard(rawText: String): PendingRide? {
@@ -786,7 +1071,9 @@ class MyAccessibilityService : AccessibilityService() {
         if (fare !in 10.0..7_000.0 || pickup !in 0.1..50.0 || trip !in 0.1..500.0) {
             return null
         }
-
+        if (!isPlausibleReading(fare, pickup, trip)) {
+            return null
+        }
         val preferences = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
         val minimumRate = preferences.getLong("flutter.evaluation_min_rate_tenths", 80L) / 10.0
         val includePickup =
@@ -814,7 +1101,18 @@ class MyAccessibilityService : AccessibilityService() {
 
         return ride
     }
+    private fun isPlausibleReading(fare: Double, pickup: Double, trip: Double): Boolean {
+        val total = pickup + trip
+        if (total <= 0.0) return false
 
+        val rate = fare / total
+
+        if (rate < 3.0 || rate > 45.0) return false
+        if (total > 20.0 && rate > 22.0) return false
+        if (total > 40.0 && rate > 12.5) return false
+
+        return true
+    }
     private fun parseReservationListCard(rawText: String): Pair<Double, Double>? {
         val normalized = normalizeDigits(rawText)
         val matchText = normalizeForMatch(normalized)
@@ -912,15 +1210,53 @@ class MyAccessibilityService : AccessibilityService() {
 
     private fun isAcceptAction(text: String): Boolean {
         val normalized = normalizeForMatch(text)
-        return normalized == "تطابق" ||
-            normalized == "تطبيق" ||
-            normalized == "قبول" ||
-            normalized == "اقبل" ||
-            normalized == "تأكيد" ||
-            normalized == "accept" ||
-            normalized == "apply" ||
-            normalized == "confirm" ||
-            normalized == "match"
+        if (normalized.isBlank()) return false
+        if (normalized.length > 120) return false
+
+        val exactLabels = setOf(
+            "تطابق",
+            "تطبيق",
+            "قبول",
+            "اقبل",
+            "تأكيد",
+            "accept",
+            "apply",
+            "confirm",
+            "match"
+        )
+        if (normalized in exactLabels) return true
+
+        val prefixLabels = listOf(
+            "قبول ",
+            "accept ",
+            "تطبيق ",
+            "apply ",
+            "تطابق ",
+            "match ",
+            "اقبل ",
+            "confirm "
+        )
+        if (prefixLabels.any { normalized.startsWith(it) }) return true
+
+        val embeddedLabels = listOf(
+            "تطابق",
+            "تطبيق",
+            "قبول",
+            "match",
+            "accept",
+            "apply"
+        )
+        return embeddedLabels.any { token ->
+            Regex("""(?:^|\s)${Regex.escape(token)}(?:\s|$)""").containsMatchIn(normalized)
+        }
+    }
+
+    private fun isNavigationAction(text: String): Boolean {
+        val normalized = normalizeForMatch(text)
+        return normalized == "استخدم نظام التوجيهات" ||
+            normalized == "ابدأ نظام التوجيهات" ||
+            normalized == "use navigation" ||
+            normalized == "start navigation"
     }
 
     private fun isReservationAcceptAction(text: String): Boolean {
@@ -935,17 +1271,21 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun isRejectAction(text: String): Boolean {
-        val normalized = normalizeForMatch(text)
-        return normalized.contains("رفض") ||
-            normalized.contains("اغلاق") ||
-            normalized.contains("الغاء") ||
-            normalized.contains("تخطي") ||
-            normalized == "x" ||
-            normalized == "×" ||
-            Regex("""\bdecline\b""").containsMatchIn(normalized) ||
-            Regex("""\breject\b""").containsMatchIn(normalized) ||
-            Regex("""\bclose\b""").containsMatchIn(normalized) ||
-            Regex("""\bskip\b""").containsMatchIn(normalized)
+    val normalized = normalizeForMatch(text)
+
+    return normalized == "رفض" ||
+        normalized == "رفض الرحلة" ||
+        normalized == "اغلاق" ||
+        normalized == "الغاء" ||
+        normalized == "الغاء الرحلة" ||
+        normalized == "تخطي" ||
+        normalized == "x" ||
+        normalized == "×" ||
+        Regex("""\bdecline\b""").matches(normalized) ||
+        Regex("""\breject\b""").matches(normalized) ||
+        Regex("""\bclose\b""").matches(normalized) ||
+        Regex("""\bskip\b""").matches(normalized)
+
     }
 
     private fun isLikelyEmptyAcceptButton(
@@ -957,7 +1297,7 @@ class MyAccessibilityService : AccessibilityService() {
     ): Boolean {
         if (!hasPendingRide || !offerContextConfirmed || text.isNotBlank()) return false
         if (className != "android.widget.Button") return false
-        if (bounds.isEmpty) return false
+        if (bounds.isEmpty) return true
 
         val screenWidth = resources.displayMetrics.widthPixels
         val screenHeight = resources.displayMetrics.heightPixels
@@ -998,6 +1338,48 @@ class MyAccessibilityService : AccessibilityService() {
         @Volatile
         private var latestUberScreenText: String = ""
 
+        /** Latest flattened Uber screen text for OCR coordinator (accessibility-first). */
+        fun getLatestOfferScreenText(): String = latestUberScreenText
+
+        /** Drop cached Uber screen text so a finished ride cannot be re-parsed. */
+        fun clearCachedOfferScreenText() {
+            latestUberScreenText = ""
+        }
+
+        /** Current accessibility offer key (fare-pickup-trip), empty when none. */
+        fun getAccessibilityOfferKey(): String =
+            activeInstance?.accessibilityOfferKey.orEmpty()
+
+        /** Fresh accessibility-cached offer for compact overlay validation. */
+        fun getFreshAccessibilityOffer(): PendingRide? =
+            activeInstance?.freshAccessibilityOffer()
+
+        /** Clear accessibility + pending cache when OCR confirms card gone. */
+        fun notifyOfferCardGone(reason: String) {
+            val service = activeInstance
+            if (service != null) {
+                service.mainHandler.post {
+                    // Prefer the session manager so OCR gates + a11y caches
+                    // and PresentedRideStore are wiped together.
+                    if (RideSessionManager.isActive()) {
+                        RideSessionManager.finishSession(reason)
+                    } else {
+                        service.clearAccessibilityOffer(discardPendingRide = true)
+                        PresentedRideStore.discard()
+                        latestUberScreenText = ""
+                        Log.d(TAG, "Accessibility Reset reason=$reason")
+                    }
+                }
+            } else {
+                PendingRideStore.discard(reason)
+                PresentedRideStore.discard()
+                latestUberScreenText = ""
+                if (RideSessionManager.isActive()) {
+                    RideSessionManager.finishSession(reason)
+                }
+            }
+        }
+
         fun hasCashPaymentOnUberScreen(): Boolean {
             if (!isUberForeground()) return false
             val text = latestUberScreenText.lowercase()
@@ -1016,6 +1398,12 @@ class MyAccessibilityService : AccessibilityService() {
             // confirms that a card disappeared.
         }
 
+        /** Compact overlay dismissal: accessibility is more reliable than garbled OCR. */
+        fun hasVisibleOfferCardOnScreen(): Boolean {
+            val service = activeInstance ?: return false
+            return service.hasVisibleOfferCard(service.readActiveWindowText())
+        }
+
         fun isUberForeground(): Boolean =
             activeInstance?.rootInActiveWindow?.packageName?.toString() ==
                 UBER_DRIVER_PACKAGE
@@ -1027,35 +1415,113 @@ class MyAccessibilityService : AccessibilityService() {
                 packageName in OCR_TEST_IMAGE_PACKAGES
         }
 
-        fun onOfferCardGoneConfirmedByOcr() {
-            activeInstance?.mainHandler?.post {
-                val service = activeInstance ?: return@post
-                val ride = PendingRideStore.snapshotFresh() ?: return@post
-                if (!isUberForeground()) {
-                    service.clearAccessibilityOffer(discardPendingRide = true)
-                    return@post
-                }
-                // Uber does not consistently emit TYPE_VIEW_CLICKED for either
-                // X or Match. Preserve the card and let the destination screen
-                // decide: an active-trip screen saves, Home/another offer does
-                // not. This is orientation-independent and never intercepts the
-                // driver's touch.
-                service.rememberRecentlyGoneRide(ride)
-                service.cancelPendingDecision()
-                service.clearAccessibilityOffer(discardPendingRide = true)
-                service.beginPendingDecision(ride, "ocr_card_disappeared")
-                Log.d(
-                    TAG,
-                    "CARD_GONE_DECISION_STARTED fare=${ride.fare} " +
-                        "pickup=${ride.pickup} trip=${ride.trip}"
-                )
-                AcceptanceDiagnostics.append(
-                    service,
-                    "CARD_GONE_DECISION_STARTED",
-                    "source=ocr fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
-                )
-            }
+        fun onOfferCardGoneConfirmedByOcr(confirmedRide: PendingRide?) {
+    val ocrRide = confirmedRide ?: return
+
+    activeInstance?.mainHandler?.post {
+        val service = activeInstance ?: return@post
+
+        // Multiple OCR callbacks can finish before WindowManager
+        // has removed the overlay. Preserve one authoritative decision.
+        if (service.pendingDecision != null) return@post
+
+        /*
+         * Accessibility is the primary source when it has a fresh offer.
+         * OCR is used only as a fallback when no fresh Accessibility offer exists.
+         *
+         * This prevents a wrong OCR snapshot after the card disappears
+         * from replacing a correct Accessibility offer.
+         */
+        val accessibilityRide = service.freshAccessibilityOffer()
+
+        val ride = accessibilityRide ?: ocrRide
+
+        if (
+            accessibilityRide != null &&
+            !sameRide(accessibilityRide, ocrRide)
+        ) {
+            Log.d(
+                TAG,
+                "OCR_CARD_GONE_IGNORED " +
+                    "ocrFare=${ocrRide.fare} " +
+                    "accessibilityFare=${accessibilityRide.fare}"
+            )
+
+            AcceptanceDiagnostics.append(
+                service,
+                "OCR_CARD_GONE_IGNORED",
+                "ocrFare=${ocrRide.fare} " +
+                    "ocrPickup=${ocrRide.pickup} " +
+                    "ocrTrip=${ocrRide.trip} " +
+                    "accessibilityFare=${accessibilityRide.fare} " +
+                    "accessibilityPickup=${accessibilityRide.pickup} " +
+                    "accessibilityTrip=${accessibilityRide.trip}"
+            )
         }
+
+        /*
+         * If another current ride exists and it does not match the
+         * authoritative ride, ignore the stale CARD_GONE callback.
+         */
+        val currentRide =
+            PresentedRideStore.snapshotFresh()
+                ?: PendingRideStore.snapshotFresh()
+
+        if (
+            currentRide != null &&
+            !sameRide(currentRide, ride) &&
+            accessibilityRide == null
+        ) {
+            Log.d(
+                TAG,
+                "STALE_CARD_GONE_IGNORED " +
+                    "oldFare=${ride.fare} " +
+                    "currentFare=${currentRide.fare}"
+            )
+            return@post
+        }
+
+        if (!isUberForeground()) {
+            service.clearAccessibilityOffer(
+                discardPendingRide = true
+            )
+            return@post
+        }
+
+        service.rememberRecentlyGoneRide(ride)
+
+        service.cancelPendingDecision()
+
+        service.clearAccessibilityOffer(discardPendingRide = false)
+        PendingRideStore.discard("ocr_card_disappeared")
+        PresentedRideStore.discard()
+        // End the presentation session after preserving the accept snapshot.
+        RideSessionManager.finishSession("ocr_card_disappeared")
+
+        Log.d(
+            TAG,
+            "CARD_GONE_DISMISSED " +
+                "source=${if (accessibilityRide != null) "accessibility" else "ocr"} " +
+                "fare=${ride.fare} " +
+                "pickup=${ride.pickup} " +
+                "trip=${ride.trip}"
+        )
+
+        AcceptanceDiagnostics.append(
+            service,
+            "CARD_GONE_DISMISSED",
+            "source=${if (accessibilityRide != null) "accessibility" else "ocr"} " +
+                "fare=${ride.fare} " +
+                "pickup=${ride.pickup} " +
+                "trip=${ride.trip}"
+        )
+    }
+}
+
+        private fun sameRide(first: PendingRide, second: PendingRide): Boolean =
+            kotlin.math.abs(first.fare - second.fare) <= 0.05 &&
+                kotlin.math.abs(first.pickup - second.pickup) <= 0.25 &&
+                kotlin.math.abs(first.trip - second.trip) <= 0.25
 
         const val ACTION_DECISION_OVERLAY_SHOWN =
             "io.flutter.tripvalue.DECISION_OVERLAY_SHOWN"

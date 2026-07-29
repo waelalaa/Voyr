@@ -58,6 +58,10 @@ object ArabicDigitImageReader {
     @Volatile
     private var cachedTemplates: List<DigitTemplate>? = null
 
+    fun preload(context: Context) {
+        templates(context.applicationContext)
+    }
+
     fun detect(
         context: Context,
         source: Bitmap,

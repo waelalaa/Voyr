@@ -7,8 +7,11 @@ import '../services/auth_service.dart';
 import '../services/entitlement_service.dart';
 import '../services/profile_service.dart';
 import '../widgets/subscription_required_dialog.dart';
-import 'auth/login_screen.dart';
-import 'dashboard_screen.dart';
+import '../screens/auth/login_screen.dart';
+import '../screens/dashboard_screen.dart';
+import '../screens/subscription_plans_screen.dart';
+import '../widgets/activation_code_dialog.dart';
+import '../widgets/subscription_watchdog.dart';
 
 class SubscriptionGuardScreen extends StatefulWidget {
   const SubscriptionGuardScreen({
@@ -90,16 +93,17 @@ class _SubscriptionGuardScreenState extends State<SubscriptionGuardScreen> {
   }
 
   void _goToDashboard() {
-    if (!mounted || _navigated) return;
-    _navigated = true;
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute<void>(
-        builder: (context) =>
-            widget.dashboardBuilder?.call(context) ?? const DashboardScreen(),
+  if (!mounted || _navigated) return;
+  _navigated = true;
+  Navigator.of(context).pushAndRemoveUntil(
+    MaterialPageRoute<void>(
+      builder: (context) => SubscriptionWatchdog(
+        child: widget.dashboardBuilder?.call(context) ?? const DashboardScreen(),
       ),
-      (_) => false,
-    );
-  }
+    ),
+    (_) => false,
+  );
+}
 
   void _goToLogin() {
     if (!mounted || _navigated) return;
@@ -124,23 +128,40 @@ class _SubscriptionGuardScreenState extends State<SubscriptionGuardScreen> {
         builder: (_) => SubscriptionRequiredDialog(
           entitlement: _blockedEntitlement!,
           onCancel: _logout,
-          onSubscribe: _showComingSoon,
-          onEnterActivationCode: null,
+          onSubscribe: _openSubscriptionPlans,
+          onEnterActivationCode: () async {
+          final activated = await showDialog<bool>(
+             context: context,
+             builder: (_) => const ActivationCodeDialog(),
+          );
+
+          if (activated == true && mounted) {
+            Navigator.of(context).pop();
+             _dialogShown = false;
+            await _verify();
+          }
+         },
         ),
       );
       if (mounted && !_navigated) _dialogShown = false;
     });
   }
 
-  Future<void> _showComingSoon() async {
+  Future<void> _openSubscriptionPlans() async {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(_ar
-            ? 'ØµÙØ­Ø© Ø§Ù„Ø§Ø´ØªØ±Ø§Ùƒ Ø³ØªØªÙˆÙØ± Ù‚Ø±ÙŠØ¨Ù‹Ø§.'
-            : 'The subscription page is coming soon.'),
+
+    Navigator.of(context).pop();
+    _dialogShown = false;
+
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const SubscriptionPlansScreen(),
       ),
     );
+
+    if (mounted && !_navigated) {
+      _showBlockedDialog();
+    }
   }
 
   Future<void> _logout() async {
@@ -158,7 +179,7 @@ class _SubscriptionGuardScreenState extends State<SubscriptionGuardScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(_ar
-              ? 'ØªØ¹Ø°Ø± ØªØ³Ø¬ÙŠÙ„ Ø§Ù„Ø®Ø±ÙˆØ¬. Ø­Ø§ÙˆÙ„ Ù…Ø±Ø© Ø£Ø®Ø±Ù‰.'
+              ? 'تعذر تسجيل الخروج. يرجى المحاولة مرة أخرى.'
               : 'Unable to log out. Please try again.'),
         ),
       );
@@ -173,9 +194,9 @@ class _SubscriptionGuardScreenState extends State<SubscriptionGuardScreen> {
       canPop: false,
       child: Scaffold(
         body: SafeArea(
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Center(
               child: _failed
                   ? Column(
                       mainAxisSize: MainAxisSize.min,
@@ -184,7 +205,7 @@ class _SubscriptionGuardScreenState extends State<SubscriptionGuardScreen> {
                         const SizedBox(height: 18),
                         Text(
                           _ar
-                              ? 'ØªØ¹Ø°Ø± Ø§Ù„ØªØ­Ù‚Ù‚ Ù…Ù† Ø§Ø´ØªØ±Ø§ÙƒÙƒ.'
+                              ? 'تعذر التحقق من اشتراكك.'
                               : 'Unable to verify your subscription.',
                           textAlign: TextAlign.center,
                           style: Theme.of(context).textTheme.titleLarge,
@@ -194,13 +215,13 @@ class _SubscriptionGuardScreenState extends State<SubscriptionGuardScreen> {
                           onPressed: _requestRunning ? null : _verify,
                           icon: const Icon(Icons.refresh_rounded),
                           label: Text(
-                              _ar ? 'Ø¥Ø¹Ø§Ø¯Ø© Ø§Ù„Ù…Ø­Ø§ÙˆÙ„Ø©' : 'Retry'),
+                              _ar ? 'إعادة المحاولة' : 'Retry'),
                         ),
                         TextButton.icon(
                           onPressed: _logoutRunning ? null : _logout,
                           icon: const Icon(Icons.logout_rounded),
                           label:
-                              Text(_ar ? 'ØªØ³Ø¬ÙŠÙ„ Ø§Ù„Ø®Ø±ÙˆØ¬' : 'Logout'),
+                              Text(_ar ? 'تسجيل الخروج' : 'Logout'),
                         ),
                       ],
                     )

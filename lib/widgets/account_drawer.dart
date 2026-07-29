@@ -59,14 +59,14 @@ class _AccountDrawerState extends State<AccountDrawer> {
       'revoked': 'Revoked',
     };
     const ar = {
-      'active': 'Ù…ÙØ¹Ù„',
-      'trial': 'ØªØ¬Ø±ÙŠØ¨ÙŠ',
-      'expired': 'Ù…Ù†ØªÙ‡ÙŠ',
-      'inactive': 'ØºÙŠØ± Ù…ÙØ¹Ù„',
-      'suspended': 'Ù…ÙˆÙ‚ÙˆÙ',
-      'revoked': 'Ù…Ù„ØºÙŠ',
+      'active': 'مفعّل',
+      'trial': 'تجريبي',
+      'expired': 'منتهي',
+      'inactive': 'غير مفعّل',
+      'suspended': 'موقوف',
+      'revoked': 'ملغي',
     };
-    return (_ar ? ar : en)[status] ?? (_ar ? 'ØºÙŠØ± Ù…Ø¹Ø±ÙˆÙ' : 'Unknown');
+    return (_ar ? ar : en)[status] ?? (_ar ? 'غير معروف' : 'Unknown');
   }
 
   String _formatDate(DateTime value) => DateFormat(
@@ -88,18 +88,18 @@ class _AccountDrawerState extends State<AccountDrawer> {
     final confirmed = await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
-            title: Text(_ar ? 'ØªØ³Ø¬ÙŠÙ„ Ø§Ù„Ø®Ø±ÙˆØ¬' : 'Logout'),
+            title: Text(_ar ? 'تسجيل الخروج' : 'Logout'),
             content: Text(_ar
-                ? 'Ù‡Ù„ Ø£Ù†Øª Ù…ØªØ£ÙƒØ¯ Ø£Ù†Ùƒ ØªØ±ÙŠØ¯ ØªØ³Ø¬ÙŠÙ„ Ø§Ù„Ø®Ø±ÙˆØ¬ØŸ'
+                ? 'هل أنت متأكد أنك تريد تسجيل الخروج؟'
                 : 'Are you sure you want to log out?'),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context, false),
-                child: Text(_ar ? 'Ø¥Ù„ØºØ§Ø¡' : 'Cancel'),
+                child: Text(_ar ? 'إلغاء' : 'Cancel'),
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(context, true),
-                child: Text(_ar ? 'ØªØ³Ø¬ÙŠÙ„ Ø§Ù„Ø®Ø±ÙˆØ¬' : 'Logout'),
+                child: Text(_ar ? 'تسجيل الخروج' : 'Logout'),
               ),
             ],
           ),
@@ -120,15 +120,17 @@ class _AccountDrawerState extends State<AccountDrawer> {
     final name = widget.profile?.displayName.trim();
     if (name != null && name.isNotEmpty) return name;
     final value = email?.trim();
-    if (value != null && value.isNotEmpty) return value.split('@').first;
-    return _ar ? 'Ø­Ø³Ø§Ø¨ ØºÙŠØ± Ù…Ø¹Ø±ÙˆÙ' : 'Unknown account';
+    if (value != null && value.isNotEmpty) {
+      return UserProfile.emailDisplayName(value);
+    }
+    return _ar ? 'حساب غير معروف' : 'Unknown account';
   }
 
   String _initials(String name) {
     final words = name.trim().split(RegExp(r'\s+')).where((e) => e.isNotEmpty);
     if (words.isEmpty ||
         name == 'Unknown account' ||
-        name == 'Ø­Ø³Ø§Ø¨ ØºÙŠØ± Ù…Ø¹Ø±ÙˆÙ') {
+        name == 'حساب غير معروف') {
       return '';
     }
     return words
@@ -151,8 +153,7 @@ class _AccountDrawerState extends State<AccountDrawer> {
     final busy = widget.isAvatarUploading || widget.isProfileLoading;
     return Semantics(
       button: true,
-      label:
-          _ar ? 'ØªØºÙŠÙŠØ± ØµÙˆØ±Ø© Ø§Ù„Ø­Ø³Ø§Ø¨' : 'Change profile picture',
+      label: _ar ? 'تغيير صورة الحساب' : 'Change profile picture',
       child: InkWell(
         key: const Key('account-avatar-button'),
         customBorder: const CircleBorder(),
@@ -217,13 +218,22 @@ class _AccountDrawerState extends State<AccountDrawer> {
 
   @override
   Widget build(BuildContext context) {
+    debugPrint(
+  'ADMIN DEBUG => '
+  'profile=${widget.profile != null}, '
+  'email=${widget.profile?.email}, '
+  'role=${widget.profile?.role}, '
+  'isAdmin=${widget.profile?.isAdmin}',
+);
     return AnimatedBuilder(
       animation: languageController,
       builder: (context, _) {
         final email = widget.accountEmail ??
+            widget.profile?.email ??
             AuthService.currentUser?.email ??
-            (_ar ? 'Ø­Ø³Ø§Ø¨ ØºÙŠØ± Ù…Ø¹Ø±ÙˆÙ' : 'Unknown account');
+            (_ar ? 'حساب غير معروف' : 'Unknown account');
         final name = _displayName(email);
+        final username = widget.profile?.formattedUsername;
         final accountBusy =
             _refreshing || widget.isLoading || widget.isProfileLoading;
         return Drawer(
@@ -234,9 +244,41 @@ class _AccountDrawerState extends State<AccountDrawer> {
                 ListTile(
                   contentPadding: const EdgeInsets.symmetric(horizontal: 18),
                   leading: _avatar(name),
-                  title: Text(name,
-                      style: const TextStyle(fontWeight: FontWeight.w900)),
-                  subtitle: Text(email),
+                  isThreeLine: username != null,
+                  title: Text(
+                    name,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (username != null)
+                        Text(
+                          username,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      Text(
+                        email,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 Padding(
                   padding: const EdgeInsets.all(16),
@@ -256,23 +298,35 @@ class _AccountDrawerState extends State<AccountDrawer> {
                 ),
                 ListTile(
                   leading: const Icon(Icons.home_rounded),
-                  title: Text(_ar ? 'Ø§Ù„Ø±Ø¦ÙŠØ³ÙŠØ©' : 'Home'),
+                  title: Text(_ar ? 'الرئيسية' : 'Home'),
                   onTap: () => Navigator.pop(context),
                 ),
                 ListTile(
+                  leading: const Icon(Icons.dashboard_rounded),
+                  title: Text(_ar ? 'لوحة الحساب' : 'Dashboard'),
+                  onTap: () => _openRoute('/account-dashboard'),
+                ),
+                ListTile(
                   leading: const Icon(Icons.history_rounded),
-                  title: Text(_ar ? 'Ø§Ù„Ø³Ø¬Ù„' : 'History'),
+                  title: Text(_ar ? 'السجل' : 'History'),
                   onTap: () => _openRoute('/history'),
                 ),
                 ListTile(
                   leading: const Icon(Icons.settings_rounded),
-                  title: Text(_ar ? 'Ø§Ù„Ø¥Ø¹Ø¯Ø§Ø¯Ø§Øª' : 'Settings'),
+                  title: Text(_ar ? 'الإعدادات' : 'Settings'),
                   onTap: () => _openRoute('/settings'),
                 ),
                 ListTile(
                   leading: const Icon(Icons.monitor_heart_outlined),
-                  title: Text(_ar ? 'Ø§Ù„ØªØ´Ø®ÙŠØµ' : 'Diagnostics'),
+                  title: Text(_ar ? 'التشخيص' : 'Diagnostics'),
                   onTap: () => _openRoute('/diagnostics'),
+                ),
+                // يظهر للأدمن فقط
+              if (widget.profile?.isAdmin == true)
+                ListTile(
+                  leading: const Icon(Icons.admin_panel_settings_rounded),
+                  title: Text(_ar ? 'لوحة الأدمن' : 'Admin Panel'),
+                  onTap: () => _openRoute('/admin'),
                 ),
                 const Divider(),
                 ListTile(
@@ -281,8 +335,7 @@ class _AccountDrawerState extends State<AccountDrawer> {
                           dimension: 22,
                           child: CircularProgressIndicator(strokeWidth: 2))
                       : const Icon(Icons.refresh_rounded),
-                  title:
-                      Text(_ar ? 'ØªØ­Ø¯ÙŠØ« Ø§Ù„Ø­Ø³Ø§Ø¨' : 'Refresh account'),
+                  title: Text(_ar ? 'تحديث الحساب' : 'Refresh account'),
                   onTap: accountBusy ? null : _refresh,
                 ),
                 ListTile(
@@ -291,7 +344,7 @@ class _AccountDrawerState extends State<AccountDrawer> {
                           dimension: 22,
                           child: CircularProgressIndicator(strokeWidth: 2))
                       : const Icon(Icons.logout_rounded),
-                  title: Text(_ar ? 'ØªØ³Ø¬ÙŠÙ„ Ø§Ù„Ø®Ø±ÙˆØ¬' : 'Logout'),
+                  title: Text(_ar ? 'تسجيل الخروج' : 'Logout'),
                   onTap: _loggingOut ? null : _confirmLogout,
                 ),
               ],
@@ -321,7 +374,7 @@ class _EntitlementDetails extends StatelessWidget {
     final value = entitlement;
     if (value == null) {
       return Text(isArabic
-          ? 'ØªØ¹Ø°Ø± ØªØ­Ù…ÙŠÙ„ Ø­Ø§Ù„Ø© Ø§Ù„Ø­Ø³Ø§Ø¨.'
+          ? 'تعذر تحميل حالة الحساب.'
           : 'Unable to load account status.');
     }
     final plan = isArabic ? value.displayPlanNameAr : value.displayPlanNameEn;
@@ -344,13 +397,13 @@ class _EntitlementDetails extends StatelessWidget {
         if (value.isTrial && value.remainingDays != null) ...[
           const SizedBox(height: 6),
           Text(isArabic
-              ? '${value.remainingDays} ÙŠÙˆÙ… Ù…ØªØ¨Ù‚ÙŠ'
+              ? '${value.remainingDays} يوم متبقي'
               : '${value.remainingDays} days remaining'),
         ],
         if (!value.isLifetime && value.expiresAt != null) ...[
           const SizedBox(height: 6),
           Text(
-              '${isArabic ? 'ÙŠÙ†ØªÙ‡ÙŠ ÙÙŠ' : 'Expires'}: ${formatDate(value.expiresAt!)}'),
+              '${isArabic ? 'ينتهي في' : 'Expires'}: ${formatDate(value.expiresAt!)}'),
         ],
       ],
     );

@@ -13,31 +13,78 @@ class ProfileService {
 
   static UserProfile? get cachedProfile => _cachedProfile;
 
-  static Future<UserProfile> getMyProfile() async {
+    static Future<UserProfile> getMyProfile() async {
+  final client = _client();
+  final user = client.auth.currentUser;
+  if (user == null) throw StateError('Authentication required.');
+
+  try {
+    final response = await client
+        .from('profiles')
+        .select(
+          'id, username, first_name, last_name, full_name, '
+          'avatar_url, phone, preferred_language',
+        )
+        .eq('id', user.id)
+        .maybeSingle();
+
+    final userRow = await client
+    .from('users')
+    .select('id, email, role')
+    .eq('id', user.id)
+    .maybeSingle();
+
+    debugPrint('CURRENT AUTH ID => ${user.id}');
+    debugPrint('CURRENT AUTH EMAIL => ${user.email}');
+    debugPrint('USER ROW DEBUG => $userRow');
+
+    final json = response == null
+        ? <String, dynamic>{
+            'id': user.id,
+            'full_name': user.userMetadata?['full_name'],
+            'username': user.userMetadata?['username'],
+            'first_name': user.userMetadata?['first_name'],
+            'last_name': user.userMetadata?['last_name'],
+            'phone': user.userMetadata?['phone'],
+            'role': userRow?['role'],
+          }
+        : <String, dynamic>{
+            ...Map<String, dynamic>.from(response),
+            'role': userRow?['role'],
+          };
+
+    final profile = UserProfile.fromJson(
+      json,
+      email: user.email,
+    );
+
+    _cachedProfile = profile;
+    return profile;
+  } catch (error) {
+    _log('Unable to load profile', error);
+    rethrow;
+  }
+}
+
+  static Future<UserProfile> updateMyProfile({
+    required String username,
+    required String firstName,
+    required String lastName,
+  }) async {
     final client = _client();
     final user = client.auth.currentUser;
     if (user == null) throw StateError('Authentication required.');
-
-    try {
-      final response = await client
-          .from('profiles')
-          .select('id, full_name, avatar_url, phone, preferred_language')
-          .eq('id', user.id)
-          .maybeSingle();
-      final json = response == null
-          ? <String, dynamic>{
-              'id': user.id,
-              'full_name': user.userMetadata?['full_name'],
-              'phone': user.userMetadata?['phone'],
-            }
-          : Map<String, dynamic>.from(response);
-      final profile = UserProfile.fromJson(json, email: user.email);
-      _cachedProfile = profile;
-      return profile;
-    } catch (error) {
-      _log('Unable to load profile', error);
-      rethrow;
-    }
+    final normalizedUsername = username.trim().toLowerCase();
+    final first = firstName.trim();
+    final last = lastName.trim();
+    await client.from('profiles').update({
+      'username': normalizedUsername,
+      'first_name': first,
+      'last_name': last,
+      'full_name': '$first $last'.trim(),
+    }).eq('id', user.id);
+    _cachedProfile = null;
+    return getMyProfile();
   }
 
   static Future<UserProfile> uploadMyAvatar({required XFile image}) async {
