@@ -296,6 +296,15 @@ class OcrCaptureService : Service() {
             service.handler.post { service.captureAndAnalyze() }
             Log.d("TripValueOCR", "FAST_SCAN_BURST_REQUESTED_BY_ACCESSIBILITY")
         }
+
+        /** First offer-card heuristic — start OCR immediately without stability settle. */
+        fun requestImmediateCaptureOnOfferFirstSeen() {
+            val service = activeInstance ?: return
+            if (service.overlayView != null || service.overlayCloseView != null) return
+            service.consecutiveNoCardFrames = 0
+            service.handler.post { service.captureAndAnalyze() }
+            Log.d("TripValueOCR", "OFFER_FIRST_SEEN_IMMEDIATE_CAPTURE")
+        }
     }
 
     private var overlaySuppressedForCapture = false

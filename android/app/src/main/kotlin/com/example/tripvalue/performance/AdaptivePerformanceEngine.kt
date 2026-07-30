@@ -16,6 +16,7 @@ object AdaptivePerformanceEngine {
         val isCompactScreen: Boolean,
         val debounceMs: Long,
         val stabilityGateQuietMs: Long,
+        val stabilityOfferCardQuietMs: Long,
         val stabilityBurstThreshold: Int,
         val ocrMinIntervalMs: Long,
         val ocrMaxRetriesPerSession: Int,
@@ -42,6 +43,7 @@ object AdaptivePerformanceEngine {
         fun logSummary(): String = buildString {
             append("tier=$tier compact=$isCompactScreen ")
             append("debounce=${debounceMs}ms stabilityQuiet=${stabilityGateQuietMs}ms ")
+            append("stabilityOfferQuiet=${stabilityOfferCardQuietMs}ms ")
             append("burst=$stabilityBurstThreshold ")
             append("ocrMin=${effectiveOcrMinIntervalMs()}ms(max=$ocrMaxRetriesPerSession) ")
             append("eager=$eagerDetectionEnabled skipOcrA11y=$skipOcrWhenA11yFresh ")
@@ -121,6 +123,7 @@ object AdaptivePerformanceEngine {
     private fun baseForTier(tier: PerformanceTier, compact: Boolean): Params {
         val debounceMs: Long
         val stabilityQuietMs: Long
+        val stabilityOfferQuietMs: Long
         val burstThreshold: Int
         val ocrMinIntervalMs: Long
         val maxRetries: Int
@@ -134,8 +137,9 @@ object AdaptivePerformanceEngine {
         when (tier) {
             PerformanceTier.LOW -> {
                 debounceMs = if (compact) 35L else 45L
-                stabilityQuietMs = if (compact) 70L else 90L
-                burstThreshold = if (compact) 9 else 7
+                stabilityQuietMs = if (compact) 55L else 75L
+                stabilityOfferQuietMs = if (compact) 38L else 45L
+                burstThreshold = if (compact) 12 else 10
                 ocrMinIntervalMs = if (compact) 300L else 260L
                 maxRetries = if (compact) 2 else 3
                 eager = compact
@@ -147,8 +151,9 @@ object AdaptivePerformanceEngine {
             }
             PerformanceTier.MEDIUM -> {
                 debounceMs = 55L
-                stabilityQuietMs = if (compact) 95L else 110L
-                burstThreshold = 6
+                stabilityQuietMs = if (compact) 80L else 95L
+                stabilityOfferQuietMs = if (compact) 42L else 48L
+                burstThreshold = if (compact) 10 else 8
                 ocrMinIntervalMs = if (compact) 240L else 200L
                 maxRetries = 4
                 eager = false
@@ -160,8 +165,9 @@ object AdaptivePerformanceEngine {
             }
             PerformanceTier.HIGH -> {
                 debounceMs = 50L
-                stabilityQuietMs = 120L
-                burstThreshold = 6
+                stabilityQuietMs = 100L
+                stabilityOfferQuietMs = 45L
+                burstThreshold = 8
                 ocrMinIntervalMs = 150L
                 maxRetries = 6
                 eager = false
@@ -173,8 +179,9 @@ object AdaptivePerformanceEngine {
             }
             PerformanceTier.FLAGSHIP -> {
                 debounceMs = 45L
-                stabilityQuietMs = 100L
-                burstThreshold = 8
+                stabilityQuietMs = 90L
+                stabilityOfferQuietMs = 40L
+                burstThreshold = 10
                 ocrMinIntervalMs = 120L
                 maxRetries = 8
                 eager = false
@@ -191,6 +198,7 @@ object AdaptivePerformanceEngine {
             isCompactScreen = compact,
             debounceMs = debounceMs,
             stabilityGateQuietMs = stabilityQuietMs,
+            stabilityOfferCardQuietMs = stabilityOfferQuietMs,
             stabilityBurstThreshold = burstThreshold,
             ocrMinIntervalMs = ocrMinIntervalMs,
             ocrMaxRetriesPerSession = maxRetries,

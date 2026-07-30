@@ -61,6 +61,7 @@ object RidePipelineProfiler {
     private val ocrExecutions = AtomicInteger(0)
     private val debouncerSkips = AtomicInteger(0)
     private val stabilityGateSkips = AtomicInteger(0)
+    private val stabilityGateEventNoise = AtomicInteger(0)
 
     private val lock = Any()
 
@@ -87,6 +88,11 @@ object RidePipelineProfiler {
 
     fun incrementStabilityGateSkips() {
         stabilityGateSkips.incrementAndGet()
+    }
+
+    /** Rapid a11y events coalesced while gate is already blocking — not full parse cycles. */
+    fun incrementStabilityGateEventNoise() {
+        stabilityGateEventNoise.incrementAndGet()
     }
 
     fun beginRideSession(offerKey: String) {
@@ -195,6 +201,7 @@ object RidePipelineProfiler {
             appendLine("Duplicate Events Ignored: ${debouncerSkips.get()}")
             appendLine("OCR Execution Count: ${ocrExecutions.get()}")
             appendLine("Processing Cycles Skipped: ${stabilityGateSkips.get()}")
+            appendLine("Stability Gate Event Noise (coalesced): ${stabilityGateEventNoise.get()}")
             appendLine("--- Analysis ---")
             appendLine("Slowest Stage: ${slowest?.let { "${displayStageNames[it.first] ?: it.first} (${it.second} ms)" } ?: "n/a"}")
             appendLine("Performance Bottleneck: $bottleneck")
@@ -298,6 +305,7 @@ object RidePipelineProfiler {
             appendLine("Duplicate Events Ignored: ${debouncerSkips.get()}")
             appendLine("OCR Execution Count: ${ocrExecutions.get()}")
             appendLine("Processing Cycles Skipped: ${stabilityGateSkips.get()}")
+            appendLine("Stability Gate Event Noise (coalesced): ${stabilityGateEventNoise.get()}")
             appendLine("--- Analysis ---")
             appendLine("Slowest Stage: n/a")
             appendLine("Performance Bottleneck: session not started before overlay")
@@ -308,6 +316,7 @@ object RidePipelineProfiler {
         appendLine("OCR executions: ${ocrExecutions.get()}")
         appendLine("Duplicate events ignored (EventDebouncer): ${debouncerSkips.get()}")
         appendLine("Skipped processing cycles (UiStabilityGate): ${stabilityGateSkips.get()}")
+        appendLine("Stability gate event noise (coalesced): ${stabilityGateEventNoise.get()}")
     }
 }
 
