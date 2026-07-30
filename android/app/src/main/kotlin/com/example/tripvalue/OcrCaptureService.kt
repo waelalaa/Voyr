@@ -2187,6 +2187,9 @@ class OcrCaptureService : Service() {
                     "trip=${parsed.trip} rate=$rate minRate=${evaluation.minimumRate} " +
                     "includePickup=${evaluation.includePickup} cash=${parsed.isCashPayment}"
             )
+            MyAccessibilityService.peekOfferDetectionLatencyMs()?.let { latencyMs ->
+                Log.d("TripValueOCR", "DETECTION_LATENCY_MS=$latencyMs source=show_overlay")
+            }
             Log.i(
                 "TripValueOCR",
                 "Overlay Updated session=${session.id} fare=${parsed.fare} " +
