@@ -44,7 +44,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
@@ -262,8 +264,6 @@ class OcrCaptureService : Service() {
                 service.suppressedFare = Double.NaN
                 service.suppressedPickup = Double.NaN
                 service.suppressedTrip = Double.NaN
-                // Resolve payment from accessibility/OCR before first paint.
-                service.paymentDetectionPending = false
                 Log.d(
                     "TripValueOCR",
                     "RESERVATION_ACCESSIBILITY_FAST_SHOW fare=$fare trip=$trip"
@@ -350,8 +350,6 @@ class OcrCaptureService : Service() {
     @Volatile
     private var lastFastScanBurstAtMs = 0L
     @Volatile
-    private var paymentDetectionPending = false
-    @Volatile
     private var paymentDetectionGeneration = 0L
     private val paymentReaderBusy = AtomicBoolean(false)
     private val tesseractIdleReleaseRunnable = Runnable {
@@ -375,8 +373,6 @@ class OcrCaptureService : Service() {
     private var overlayView: View? = null
     @Volatile
     private var overlayCloseView: View? = null
-    @Volatile
-    private var overlayPaymentView: TextView? = null
     private var overlayAutoHideRunnable: Runnable? = null
     private var windowManager: WindowManager? = null
     @Volatile
@@ -686,7 +682,6 @@ class OcrCaptureService : Service() {
                         paymentDetectionGeneration + 1L
                     }
                     paymentDetectionGeneration = paymentGeneration
-                    if (!paymentReaderBusy.get()) paymentDetectionPending = false
                     val ocrCashPayment = detectsCashPayment(fullText)
                     val accessibilityCashPayment =
                         MyAccessibilityService.hasCashPaymentOnUberScreen()
@@ -706,7 +701,7 @@ class OcrCaptureService : Service() {
                     Log.d(
                         "TripValueOCR",
                         "PAYMENT_METHOD_DETECTED=${if (currentFrameCashPayment) "cash" else "electronic"} " +
-                            "ocr=$ocrCashPayment tess=async " +
+                            "ocr=$ocrCashPayment tess=sync_crop " +
                             "accessibility=$accessibilityCashPayment tripMinutes=$currentFrameTripMinutes"
                     )
                     Log.d("TripValueOCR", fullText)
@@ -3679,6 +3674,17 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             text.contains("\u0646\u0642\u062f\u0627")
     }
 
+    private fun detectsElectronicPayment(raw: String): Boolean {
+        val text = normalizeText(raw).lowercase(Locale.ROOT)
+        return text.contains("card payment") ||
+            text.contains("electronic payment") ||
+            text.contains("visa") ||
+            text.contains("\u0641\u064a\u0632\u0627") ||
+            text.contains("\u0628\u0637\u0627\u0642\u0629") ||
+            text.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a") ||
+            text.contains("\u062f\u0641\u0639 \u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a")
+    }
+
     private fun detectsArabicCashLabel(
         bitmap: Bitmap,
         result: Text,
@@ -3706,62 +3712,52 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         }
     }
 
-    private fun detectArabicCashLabelAsync(
+    private fun detectArabicCashLabelBlocking(
         bitmap: Bitmap,
         result: Text,
-        generation: Long,
-        reservationLayout: Boolean
-    ) {
+        reservationLayout: Boolean,
+        timeoutMs: Long,
+        generation: Long
+    ): Boolean? {
         if (!paymentReaderBusy.compareAndSet(false, true)) {
-            Log.d("TripValueOCR", "PAYMENT_ASYNC_SKIPPED_READER_BUSY generation=$generation")
-            return
+            Log.d("TripValueOCR", "PAYMENT_SYNC_READER_BUSY generation=$generation")
+            return null
         }
-        paymentDetectionPending = true
-        val leftRatio = if (reservationLayout) 0.54f else 0.68f
-        val left = (bitmap.width * leftRatio).toInt().coerceIn(0, bitmap.width - 1)
-        val right = (bitmap.width * 0.95f).toInt().coerceIn(left + 1, bitmap.width)
-        val product = findUberAnchor(result)
-        val fallbackTop = (bitmap.height * 0.65f).toInt()
-        val top = (product?.let {
-            it.bottom + (bitmap.height * if (reservationLayout) 0.12f else 0.072f).toInt()
-        } ?: fallbackTop).coerceIn(0, bitmap.height - 1)
-        val bottom = (top + (bitmap.height * if (reservationLayout) 0.07f else 0.058f).toInt())
-            .coerceIn(top + 1, bitmap.height)
-        val crop = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top)
+        val latch = CountDownLatch(1)
+        val holder = booleanArrayOf(false)
+        val resolved = booleanArrayOf(false)
         val startedAt = SystemClock.elapsedRealtime()
         Thread({
-            val cash = try {
-                TesseractPriceReader.containsArabicCashLabel(this, crop)
+            try {
+                if (generation != paymentDetectionGeneration) return@Thread
+                val cash = detectsArabicCashLabel(bitmap, result, reservationLayout)
+                if (generation != paymentDetectionGeneration) return@Thread
+                holder[0] = cash
+                resolved[0] = true
             } finally {
-                crop.recycle()
                 paymentReaderBusy.set(false)
                 scheduleTesseractIdleRelease()
+                latch.countDown()
             }
-            Log.d(
-                "TripValueOCR",
-                "PAYMENT_ASYNC_RESULT cash=$cash generation=$generation " +
-                    "durationMs=${SystemClock.elapsedRealtime() - startedAt}"
-            )
-            if (generation != paymentDetectionGeneration) {
-                Log.d(
-                    "TripValueOCR",
-                    "PAYMENT_ASYNC_STALE ignored=$generation current=$paymentDetectionGeneration"
-                )
-                return@Thread
-            }
-            paymentDetectionPending = false
-            lastPaymentCardCash = cash
-            if (cash) {
-                currentFrameCashPayment = true
-                unconfirmedRide = unconfirmedRide?.copy(isCashPayment = true)
-            }
-            mainHandler.post { updateOverlayPaymentBadge(cash) }
         }, "TripValuePaymentReader").start()
+        val awaited = try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+        Log.d(
+            "TripValueOCR",
+            "PAYMENT_SYNC_RESULT cash=${if (resolved[0]) holder[0] else "timeout"} " +
+                "generation=$generation awaited=$awaited " +
+                "durationMs=${SystemClock.elapsedRealtime() - startedAt}"
+        )
+        return if (resolved[0]) holder[0] else null
     }
 
     /**
-     * Resolve cash vs card before the first overlay paint. Uses the same
-     * accessibility text as fare parsing, then a one-shot sync payment crop.
+     * Resolve cash vs card before the first overlay paint. Uses accessibility
+     * text first, then a bounded sync payment-crop Tesseract read. Never shows
+     * the overlay until a definitive Boolean is returned.
      */
     private fun resolvePaymentBeforeShow(
         parsed: ParsedRide,
@@ -3771,84 +3767,67 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         reservationLayout: Boolean = parsed.isReservation
     ): Boolean {
         if (parsed.isCashPayment) {
-            lastPaymentCardCash = true
-            currentFrameCashPayment = true
+            rememberResolvedPayment(true)
             return true
         }
         ocrText?.let { text ->
             if (detectsCashPayment(text)) {
-                lastPaymentCardCash = true
-                currentFrameCashPayment = true
+                rememberResolvedPayment(true)
                 return true
+            }
+            if (detectsElectronicPayment(text)) {
+                rememberResolvedPayment(false)
+                return false
             }
         }
         MyAccessibilityService.parsePaymentMethodFromScreenText(
             MyAccessibilityService.getLatestOfferScreenText()
         )?.let { resolved ->
-            lastPaymentCardCash = resolved
-            currentFrameCashPayment = resolved
+            rememberResolvedPayment(resolved)
             return resolved
         }
-        when (lastPaymentCardCash) {
-            true -> return true
-            false -> return false
-            null -> Unit
+        lastPaymentCardCash?.let { cached ->
+            return cached
         }
         if (bitmap != null && fullResult != null && !bitmap.isRecycled) {
-            // Sync Tesseract on A04s blocks show for ~2.5s. Defer to the existing
-            // async reader and show the fare decision immediately; badge updates
-            // when PAYMENT_ASYNC_RESULT arrives (does not affect rate math).
-            val generation = if (paymentReaderBusy.get()) {
-                paymentDetectionGeneration
-            } else {
-                paymentDetectionGeneration + 1L
-            }
+            val generation = paymentDetectionGeneration + 1L
             paymentDetectionGeneration = generation
-            detectArabicCashLabelAsync(bitmap, fullResult, generation, reservationLayout)
-            Log.d(
-                "TripValueOCR",
-                "PAYMENT_DEFERRED_ASYNC default=false reservation=$reservationLayout"
-            )
-            return false
+            detectArabicCashLabelBlocking(
+                bitmap,
+                fullResult,
+                reservationLayout,
+                timeoutMs = 150L,
+                generation = generation
+            )?.let { tessCash ->
+                rememberResolvedPayment(tessCash)
+                return tessCash
+            }
         }
-        lastPaymentCardCash = false
-        currentFrameCashPayment = false
+        // Last-resort: accessibility may have partial text by now.
+        MyAccessibilityService.parsePaymentMethodFromScreenText(
+            MyAccessibilityService.getLatestOfferScreenText()
+        )?.let { resolved ->
+            Log.d("TripValueOCR", "PAYMENT_LAST_RESORT_A11Y cash=$resolved")
+            rememberResolvedPayment(resolved)
+            return resolved
+        }
+        Log.w(
+            "TripValueOCR",
+            "PAYMENT_UNDETECTABLE_LAST_RESORT assuming electronic after sync chain"
+        )
+        rememberResolvedPayment(false)
         return false
+    }
+
+    private fun rememberResolvedPayment(isCash: Boolean) {
+        lastPaymentCardCash = isCash
+        currentFrameCashPayment = isCash
     }
 
     private fun scheduleTesseractIdleRelease() {
         if (!::handler.isInitialized) return
         handler.removeCallbacks(tesseractIdleReleaseRunnable)
         handler.postDelayed(tesseractIdleReleaseRunnable, 90_000L)
-    }
-
-    private fun updateOverlayPaymentBadge(isCash: Boolean?) {
-        val paymentView = overlayPaymentView ?: return
-        val arabic = prefersArabic()
-        val density = resources.displayMetrics.density
-        paymentView.text = when (isCash) {
-            true -> if (arabic) "\uD83D\uDCB5  \u0643\u0627\u0634" else "\uD83D\uDCB5  CASH"
-            false -> if (arabic) "\uD83D\uDCB3  \u0641\u064a\u0632\u0627" else "\uD83D\uDCB3  VISA"
-            null -> if (arabic) "\u23F3  \u062a\u062d\u062f\u064a\u062f \u0627\u0644\u062f\u0641\u0639" else "\u23F3  PAYMENT"
-        }
-        paymentView.contentDescription = when (isCash) {
-            true -> if (arabic) "\u062f\u0641\u0639 \u0646\u0642\u062f\u064a" else "Cash payment"
-            false -> if (arabic) "\u062f\u0641\u0639 \u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a" else "Electronic payment"
-            null -> if (arabic) "\u062c\u0627\u0631\u064a \u062a\u062d\u062f\u064a\u062f \u0637\u0631\u064a\u0642\u0629 \u0627\u0644\u062f\u0641\u0639" else "Detecting payment method"
-        }
-        paymentView.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 18f * density
-            setColor(Color.parseColor("#AA101216"))
-            setStroke(
-                (1.5f * density).toInt().coerceAtLeast(1),
-                when (isCash) {
-                    true -> Color.parseColor("#CC78F59B")
-                    false -> Color.parseColor("#CC8DB8FF")
-                    null -> Color.parseColor("#CCFFFFFF")
-                }
-            )
-        }
     }
 
     private fun extractTripMinutes(raw: String): Int? {
@@ -4502,7 +4481,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         tripMinutes: Int? = null,
         maxTripMinutes: Int = 30,
         isReservation: Boolean = false,
-        isCashPayment: Boolean = false
+        isCashPayment: Boolean
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
             Log.d("TripValueOCR", "Overlay permission not granted")
@@ -4838,7 +4817,6 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     SystemClock.elapsedRealtime() + overlayShowAnimationMs + activeAutoHideMs
                 overlayView = root
                 overlayCloseView = closeButton
-                overlayPaymentView = paymentView
                 currentOverlayIsReservation = isReservation
                 overlayMissingCardFrames = 0
                 MyAccessibilityService.onDecisionOverlayShown()
@@ -4972,7 +4950,6 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         } finally {
             overlayView = null
             overlayCloseView = null
-            overlayPaymentView = null
             currentOverlayIsReservation = false
             // Compact: allow a later card with the same numbers after hide.
             // A71 keeps lastKey until card_gone / session finish so auto-hide
