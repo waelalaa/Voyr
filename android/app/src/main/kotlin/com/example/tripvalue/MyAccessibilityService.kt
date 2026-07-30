@@ -16,6 +16,10 @@ import com.example.tripvalue.accessibility.AccessibilityNodeReader
 import com.example.tripvalue.accessibility.EventDebouncer
 import com.example.tripvalue.accessibility.UiStabilityGate
 import com.example.tripvalue.detection.AccessibilityParser
+import com.example.tripvalue.device.ProfileManager
+import com.example.tripvalue.performance.PerformanceManager
+import com.example.tripvalue.profiling.RidePipelineProfiler
+import android.os.Process
 import kotlin.math.max
 
 class MyAccessibilityService : AccessibilityService() {
@@ -58,11 +62,26 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     /** No cached offer yet — parse eagerly instead of waiting for map bursts to settle. */
-    private fun isEagerOfferDetection(): Boolean =
-        !OcrCaptureService.isDecisionOverlayVisible() &&
+    private fun isEagerOfferDetection(): Boolean {
+        val adaptive = PerformanceManager.getAdaptiveParams()
+        if (adaptive?.eagerDetectionEnabled == true) {
+            return !OcrCaptureService.isDecisionOverlayVisible()
+        }
+        return !OcrCaptureService.isDecisionOverlayVisible() &&
             !PendingRideStore.hasFresh() &&
             pendingDecision == null &&
             accessibilityOfferRide == null
+    }
+
+    private fun applyAdaptivePerformanceParams() {
+        val params = PerformanceManager.getAdaptiveParams() ?: return
+        screenDebouncer.setMinIntervalMs(params.debounceMs)
+        uiStabilityGate.configure(
+            quietPeriodMs = params.stabilityGateQuietMs,
+            burstThreshold = params.stabilityBurstThreshold
+        )
+        Process.setThreadPriority(a11yThread.threadId, params.threadPriority)
+    }
 
     private fun scheduleNonClickRefresh(preferredDelayMs: Long? = null) {
         if (nonClickRefreshQueued) return
@@ -162,6 +181,7 @@ class MyAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
+        RidePipelineProfiler.onAccessibilityEventReceived()
         // Adding our TYPE_APPLICATION_OVERLAY window emits accessibility events
         // from TripValue itself. Those events are not evidence that the Uber
         // request card disappeared; dismissing here made a freshly shown banner
@@ -267,14 +287,16 @@ class MyAccessibilityService : AccessibilityService() {
 
         // Tree walk + parsing off main thread; overlay fast-hide above stays immediate.
         a11yHandler.post {
-            val activeScreenText = readActiveWindowText()
-            mainHandler.post {
-                processUberClickDecision(
-                    clickSnapshot = clickSnapshot,
-                    activeScreenText = activeScreenText,
-                    presentedRideAtClick = presentedRideAtClick,
-                    overlayWasVisible = overlayWasVisible
-                )
+            RidePipelineProfiler.measure(RidePipelineProfiler.Stage.ACCESSIBILITY_EVENT) {
+                val activeScreenText = readActiveWindowText()
+                mainHandler.post {
+                    processUberClickDecision(
+                        clickSnapshot = clickSnapshot,
+                        activeScreenText = activeScreenText,
+                        presentedRideAtClick = presentedRideAtClick,
+                        overlayWasVisible = overlayWasVisible
+                    )
+                }
             }
         }
     }
@@ -472,11 +494,13 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun processNonClickUberScreenBackground() {
-        if (!isEagerOfferDetection() && !uiStabilityGate.allowProcessing()) return
-        val screenText = readActiveWindowText()
-        val hash = AccessibilityNodeReader.contentHash(screenText)
-        if (!screenDebouncer.shouldProcess(hash)) return
-        mainHandler.post { applyNonClickScreenUpdate(screenText) }
+        RidePipelineProfiler.measure(RidePipelineProfiler.Stage.ACCESSIBILITY_EVENT) {
+            if (!isEagerOfferDetection() && !uiStabilityGate.allowProcessing()) return
+            val screenText = readActiveWindowText()
+            val hash = AccessibilityNodeReader.contentHash(screenText)
+            if (!screenDebouncer.shouldProcess(hash)) return
+            mainHandler.post { applyNonClickScreenUpdate(screenText) }
+        }
     }
 
     private fun applyNonClickScreenUpdate(screenText: String) {
@@ -488,6 +512,7 @@ class MyAccessibilityService : AccessibilityService() {
             if (offerCardFirstSeenAtMs == 0L) {
                 offerCardFirstSeenAtMs = android.os.SystemClock.elapsedRealtime()
                 Log.d(TAG, "OFFER_CARD_FIRST_SEEN")
+                RidePipelineProfiler.beginRideSession("first_seen_${offerCardFirstSeenAtMs}")
             }
         } else if (!OcrCaptureService.isDecisionOverlayVisible()) {
             offerCardFirstSeenAtMs = 0L
@@ -522,11 +547,15 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
+        applyAdaptivePerformanceParams()
     }
 
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        ProfileManager.initialize(this)
+        PerformanceManager.initialize(this)
+        applyAdaptivePerformanceParams()
         RideSessionManager.registerAccessibilityClearHook {
             resetAccessibilityOfferCachesForSession()
         }
@@ -823,11 +852,14 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun cacheAccessibilityOffer(rawText: String): PendingRide? {
-        val ride = parseAccessibilityOffer(rawText) ?: return null
+        val ride = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_PARSING) {
+            parseAccessibilityOffer(rawText)
+        } ?: return null
         val key = "${ride.fare}-${ride.pickup}-${ride.trip}"
         val isNewOffer = isNewAccessibilityOffer(ride)
 
         if (isNewOffer) {
+            RidePipelineProfiler.beginRideSession(key)
             // Wipe previous session caches first, then bind this offer to a
             // brand-new session before writing PendingRide.
             RideSessionManager.startNewSession("accessibility_new_offer")

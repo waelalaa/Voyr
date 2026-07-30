@@ -1,6 +1,7 @@
 package com.example.tripvalue.accessibility
 
 import android.graphics.Rect
+import com.example.tripvalue.profiling.RidePipelineProfiler
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.ArrayDeque
@@ -24,6 +25,7 @@ object AccessibilityNodeReader {
         val values = ArrayList<String>(64)
         queue.addLast(root)
         var visited = 0
+        val traverseStartNs = System.nanoTime()
         try {
             while (queue.isNotEmpty() && visited < maxNodes) {
                 val node = queue.removeFirst()
@@ -40,9 +42,19 @@ object AccessibilityNodeReader {
             }
             recycleQueue(queue)
         } finally {
+            RidePipelineProfiler.addStageDuration(
+                RidePipelineProfiler.Stage.TREE_TRAVERSAL,
+                (System.nanoTime() - traverseStartNs) / 1_000_000L
+            )
             recycleSafely(root)
         }
-        return values.distinct().joinToString(" ")
+        val extractStartNs = System.nanoTime()
+        val text = values.distinct().joinToString(" ")
+        RidePipelineProfiler.addStageDuration(
+            RidePipelineProfiler.Stage.TEXT_EXTRACTION,
+            (System.nanoTime() - extractStartNs) / 1_000_000L
+        )
+        return text
     }
 
     fun collectClickSnapshot(

@@ -58,6 +58,7 @@ object PerformanceOptimizer {
                         TAG,
                         "Runtime downgrade tier=$next avgMs=$avgMs slowRatio=$slowRatio"
                     )
+                    PerformanceManager.refreshAdaptiveParams()
                 }
             }
             fastRatio >= UPGRADE_FAST_RATIO && currentTier != PerformanceTier.FLAGSHIP -> {
@@ -71,6 +72,7 @@ object PerformanceOptimizer {
                         TAG,
                         "Runtime upgrade tier=$next avgMs=$avgMs fastRatio=$fastRatio"
                     )
+                    PerformanceManager.refreshAdaptiveParams()
                 }
             }
             else -> {

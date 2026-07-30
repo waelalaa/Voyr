@@ -73,4 +73,10 @@ object AcceptanceDiagnostics {
                 .apply()
         }
     }
+
+    /** Multi-line performance report; lines joined with RS so entry storage stays one row. */
+    fun appendPerformanceReport(context: Context, report: String) {
+        val body = report.trim().replace("\n", "\u001E")
+        append(context, "PERF_DIAGNOSTICS", body)
+    }
 }

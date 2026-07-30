@@ -208,6 +208,78 @@ class OCRStrategyTierTest {
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
+class AdaptivePerformanceEngineTest {
+
+    private val device = sampleDevice()
+    private val compactDevice = device.copy(heightPx = 1600)
+
+    @Test
+    fun lowCompact_enablesEagerAndSkipOcr() {
+        val profile = sampleProfile(PerformanceTier.LOW)
+        val params = AdaptivePerformanceEngine.build(profile, compactDevice)
+        assertTrue(params.eagerDetectionEnabled)
+        assertTrue(params.isCompactScreen)
+        assertTrue(params.skipOcrWhenA11yFresh)
+        assertTrue(params.debounceMs <= 40L)
+    }
+
+    @Test
+    fun flagship_disablesSkipOcr() {
+        val profile = sampleProfile(PerformanceTier.FLAGSHIP)
+        val params = AdaptivePerformanceEngine.build(profile, device)
+        assertEquals(false, params.skipOcrWhenA11yFresh)
+        assertEquals(false, params.eagerDetectionEnabled)
+    }
+
+    @Test
+    fun runtimeNudge_increasesEffectiveInterval() {
+        val profile = sampleProfile(PerformanceTier.LOW)
+        val built = AdaptivePerformanceEngine.build(profile, compactDevice)
+        val nudged = built.copy(runtimeOcrIntervalNudgeMs = 70L)
+        AdaptivePerformanceEngine.resetForTests()
+        AdaptivePerformanceEngine.build(profile, compactDevice)
+        assertTrue(nudged.effectiveOcrMinIntervalMs() > built.ocrMinIntervalMs)
+    }
+
+    private fun sampleProfile(tier: PerformanceTier) = PerformanceProfile(
+        tier = tier,
+        cpuArch = "arm64-v8a",
+        cpuCores = 8,
+        availRamMb = 2048,
+        totalRamMb = 4096,
+        androidVersion = 34,
+        widthPx = 1080,
+        heightPx = 2400,
+        densityDpi = 440,
+        screenCategory = ScreenCategory.PHONE_PORTRAIT_STANDARD,
+        gpuInfo = "test-gpu",
+        benchmarkScore = 80
+    )
+
+    private fun sampleDevice() = DeviceProfile(
+        widthPx = 1080,
+        heightPx = 2400,
+        density = 2.75f,
+        densityDpi = 440,
+        fontScale = 1f,
+        displayScaling = 2.75f,
+        smallestWidthDp = 393,
+        aspectRatio = 0.45f,
+        orientation = "portrait",
+        safeInsets = Rect(),
+        statusBarHeightPx = 0,
+        navBarHeightPx = 0,
+        androidVersion = 34,
+        manufacturer = "Test",
+        model = "Generic",
+        isTablet = false,
+        isFoldable = false,
+        screenCategory = ScreenCategory.PHONE_PORTRAIT_STANDARD
+    )
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class PerformanceManagerTest {
 
     private lateinit var context: Context
@@ -230,5 +302,6 @@ class PerformanceManagerTest {
         assertNotNull(PerformanceManager.getProfile())
         assertNotNull(PerformanceManager.getOcrStrategy())
         assertNotNull(PerformanceManager.getRetryStrategy())
+        assertNotNull(PerformanceManager.getAdaptiveParams())
     }
 }

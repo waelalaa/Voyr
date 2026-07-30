@@ -34,6 +34,15 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     super.dispose();
   }
 
+  String _formatEntry(String entry) {
+    const marker = '| PERF_DIAGNOSTICS |';
+    final markerIndex = entry.indexOf(marker);
+    if (markerIndex < 0) return entry;
+    final prefix = entry.substring(0, markerIndex + marker.length);
+    final body = entry.substring(markerIndex + marker.length).replaceAll('\u001e', '\n');
+    return '$prefix\n$body';
+  }
+
   Future<void> _load() async {
     setState(() => loading = true);
     try {
@@ -52,7 +61,9 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
 
   Future<void> _copy() async {
     final ar = languageController.isArabic;
-    await Clipboard.setData(ClipboardData(text: entries.reversed.join('\n')));
+    await Clipboard.setData(
+      ClipboardData(text: entries.reversed.map(_formatEntry).join('\n')),
+    );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(ar ? 'تم نسخ السجل' : 'Diagnostics copied')),
@@ -118,8 +129,8 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                 children: [
                   Text(
                     ar
-                        ? 'يسجل وقت الضغطة واسم زر Uber فقط. لا يحفظ صورًا أو عناوين.'
-                        : 'Records only the time and Uber button label. No screenshots or addresses are saved.',
+                        ? 'يسجل أحداث قبول Uber وتقارير أداء كل رحلة (توقيت المراحل، الذاكرة، عنق الزجاجة). لا يحفظ صورًا أو عناوين.'
+                        : 'Logs Uber acceptance events and per-ride Performance Diagnostics (stage timings, memory, bottlenecks). No screenshots or addresses are saved.',
                     style: const TextStyle(color: Color(0xFF91A4B7)),
                   ),
                   const SizedBox(height: 12),
@@ -163,7 +174,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                   child: TvCard(
                     padding: const EdgeInsets.all(14),
                     child: SelectableText(
-                      entry,
+                      _formatEntry(entry),
                       textDirection: TextDirection.ltr,
                       style: const TextStyle(
                         fontFamily: 'monospace',

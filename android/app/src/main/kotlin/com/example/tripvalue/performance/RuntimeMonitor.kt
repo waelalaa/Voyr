@@ -24,6 +24,7 @@ object RuntimeMonitor {
         recentDurationsMs.addLast(durationMs)
         Log.d(TAG, "RuntimeMonitor ocrFrameMs=$durationMs window=${recentDurationsMs.size}")
         PerformanceOptimizer.adjustIfNeeded(this)
+        AdaptivePerformanceEngine.adjustFromRuntime(this)
     }
 
     internal fun averageDurationMs(): Long {

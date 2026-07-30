@@ -32,8 +32,10 @@ import com.example.tripvalue.detection.DeviceProfile
 import com.example.tripvalue.detection.RideDetectionCoordinator
 import com.example.tripvalue.device.ProfileManager
 import com.example.tripvalue.performance.CPUOptimizer
+import com.example.tripvalue.performance.AdaptivePerformanceEngine
 import com.example.tripvalue.performance.PerformanceManager
 import com.example.tripvalue.performance.RuntimeMonitor
+import com.example.tripvalue.profiling.RidePipelineProfiler
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -343,6 +345,8 @@ class OcrCaptureService : Service() {
     private var lastPaymentCardCash: Boolean? = null
     @Volatile
     private var consecutiveNoCardFrames = 0
+    private var sessionOcrFailureCount = 0
+    private var lastFullOcrStartedAtMs = 0L
     @Volatile
     private var lastFastScanBurstAtMs = 0L
     @Volatile
@@ -409,6 +413,9 @@ class OcrCaptureService : Service() {
         RideSessionManager.registerOcrClearHook { resetOcrRideSessionState() }
         handlerThread.start()
         handler = Handler(handlerThread.looper)
+        PerformanceManager.getAdaptiveParams()?.let { params ->
+            Process.setThreadPriority(handlerThread.threadId, params.threadPriority)
+        }
         // Load the generic digit classifier before the first Uber card. The
         // first real offer must not pay the asset decoding/warm-up cost.
         handler.post { ArabicDigitImageReader.preload(this) }
@@ -506,10 +513,17 @@ class OcrCaptureService : Service() {
         handler.postDelayed(object : Runnable {
             override fun run() {
                 captureAndAnalyze()
+                val adaptive = PerformanceManager.getAdaptiveParams()
                 val perfSettings = PerformanceManager.getOptimizerSettings()
-                val idleMs = perfSettings?.idleScanIntervalMs ?: 120L
-                val overlayMs = perfSettings?.overlayScanIntervalMs ?: 100L
-                val noCardMs = perfSettings?.noCardScanIntervalMs ?: 220L
+                val idleMs = adaptive?.effectiveIdleScanIntervalMs()
+                    ?: perfSettings?.idleScanIntervalMs
+                    ?: 120L
+                val overlayMs = adaptive?.overlayScanIntervalMs
+                    ?: perfSettings?.overlayScanIntervalMs
+                    ?: 100L
+                val noCardMs = adaptive?.effectiveNoCardScanIntervalMs()
+                    ?: perfSettings?.noCardScanIntervalMs
+                    ?: 220L
                 handler.postDelayed(
                     this,
                     when {
@@ -572,9 +586,55 @@ class OcrCaptureService : Service() {
                 return
             }
 
+            val adaptive = PerformanceManager.getAdaptiveParams()
+            val minOcrInterval = adaptive?.effectiveOcrMinIntervalMs() ?: 120L
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastFullOcrStartedAtMs < minOcrInterval) {
+                isProcessing = false
+                bitmap.recycle()
+                return
+            }
+
+            if (shouldSkipFullOcrForFreshAccessibility(adaptive)) {
+                Log.d("TripValueOCR", "ADAPTIVE_SKIP_FULL_OCR a11y_fresh failures=$sessionOcrFailureCount")
+                if (isCompactScreen(bitmap.height)) {
+                    showCompactPendingOfferFromStore("adaptive_skip_ocr")
+                }
+                isProcessing = false
+                bitmap.recycle()
+                return
+            }
+
+            if (
+                adaptive != null &&
+                sessionOcrFailureCount >= adaptive.ocrMaxRetriesPerSession &&
+                RideSessionManager.isActive()
+            ) {
+                if (shouldSkipFullOcrForFreshAccessibility(adaptive)) {
+                    Log.d("TripValueOCR", "ADAPTIVE_SKIP_FULL_OCR retry_cap_a11y")
+                    if (isCompactScreen(bitmap.height)) {
+                        showCompactPendingOfferFromStore("adaptive_retry_cap")
+                    }
+                } else {
+                    Log.d(
+                        "TripValueOCR",
+                        "ADAPTIVE_OCR_SESSION_CAP failures=$sessionOcrFailureCount max=${adaptive.ocrMaxRetriesPerSession}"
+                    )
+                }
+                isProcessing = false
+                bitmap.recycle()
+                return
+            }
+
+            lastFullOcrStartedAtMs = nowMs
             val ocrFrameStartedAt = SystemClock.elapsedRealtime()
+            RidePipelineProfiler.incrementOcrExecutions()
             recognizer.process(InputImage.fromBitmap(bitmap, 0))
                 .addOnSuccessListener(ocrCallbackExecutor) { fullResult ->
+                    RidePipelineProfiler.addStageDuration(
+                        RidePipelineProfiler.Stage.OCR,
+                        SystemClock.elapsedRealtime() - ocrFrameStartedAt
+                    )
                     RuntimeMonitor.recordOcrFrameDuration(
                         SystemClock.elapsedRealtime() - ocrFrameStartedAt
                     )
@@ -814,7 +874,9 @@ class OcrCaptureService : Service() {
                     // Distances are already reliable from the full OCR.
                     // Do NOT OCR distance rectangles anymore.
                     val cleanFullText = stripOwnOverlayLines(fullText)
-                    val parsedTextCard = RideCardParser.parseFromTextResult(fullResult)
+                    val parsedTextCard = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_PARSING) {
+                        RideCardParser.parseFromTextResult(fullResult)
+                    }
                     if (parsedTextCard?.source == "spatial_fare_near_uber_card") {
                         // ML Kit can repeatedly turn clear Arabic fare glyphs
                         // into another valid-looking decimal (98.16 -> 94.11).
@@ -868,6 +930,7 @@ class OcrCaptureService : Service() {
                     val standardDistances = extractDistances(cleanFullText)
                     if (standardDistances.size < 2) {
                         Log.d("TripValueOCR", "FAST_DISTANCES_MISSING")
+                        recordSessionOcrFailure(adaptive)
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
@@ -908,8 +971,14 @@ class OcrCaptureService : Service() {
                     val fareBitmap = cropAnchorRect(bitmap, rects.fare, 1, "fare")
                     saveAnchorDebugBitmapIfNeeded(fareBitmap, 1, "fare")
 
+                    RidePipelineProfiler.incrementOcrExecutions()
+                    val anchorOcrStartedAt = SystemClock.elapsedRealtime()
                     recognizer.process(InputImage.fromBitmap(fareBitmap, 0))
                         .addOnSuccessListener(ocrCallbackExecutor) { fareResult ->
+                            RidePipelineProfiler.addStageDuration(
+                                RidePipelineProfiler.Stage.OCR,
+                                SystemClock.elapsedRealtime() - anchorOcrStartedAt
+                            )
                             val fare = VisualPriceReader.detect(fareBitmap, fareResult.text, distances[0], distances[1])
                                 ?: PricePatternReader.detect(fareResult.text, distances[0], distances[1], fareBitmap)
                                 ?: PriceDetector.detectFare(fareBitmap, fareResult.text)
@@ -1082,6 +1151,36 @@ class OcrCaptureService : Service() {
     private fun isCompactScreen(screenHeightPx: Int = resources.displayMetrics.heightPixels): Boolean =
         DeviceProfile.isCompactScreen(screenHeightPx)
 
+    private fun shouldSkipFullOcrForFreshAccessibility(
+        adaptive: AdaptivePerformanceEngine.Params?
+    ): Boolean {
+        if (adaptive?.skipOcrWhenA11yFresh != true) return false
+        if (MyAccessibilityService.getFreshAccessibilityOffer() != null) return true
+        if (!RideSessionManager.isActive()) return false
+        val pending = PendingRideStore.snapshotFresh()?.takeIf { !it.isReservation } ?: return false
+        val parsed =
+            AccessibilityParser.parse(MyAccessibilityService.getLatestOfferScreenText())
+                ?: return false
+        return kotlin.math.abs(parsed.fare - pending.fare) <= 0.08 &&
+            kotlin.math.abs(parsed.pickup - pending.pickup) <= 0.20 &&
+            kotlin.math.abs(parsed.trip - pending.trip) <= 0.20
+    }
+
+    private fun recordSessionOcrFailure(adaptive: AdaptivePerformanceEngine.Params?) {
+        sessionOcrFailureCount++
+        val max = adaptive?.ocrMaxRetriesPerSession ?: return
+        if (sessionOcrFailureCount >= max) {
+            Log.d(
+                "TripValueOCR",
+                "ADAPTIVE_OCR_RETRY_CAP_REACHED failures=$sessionOcrFailureCount max=$max"
+            )
+        }
+    }
+
+    private fun clearSessionOcrFailures() {
+        sessionOcrFailureCount = 0
+    }
+
     private fun clearOfferPresentationGate(reason: String) {
         lastKey = ""
         lastSentAt = 0L
@@ -1106,6 +1205,8 @@ class OcrCaptureService : Service() {
         suppressedTrip = Double.NaN
         consecutiveNoCardFrames = 0
         overlayMissingCardFrames = 0
+        sessionOcrFailureCount = 0
+        lastFullOcrStartedAtMs = 0L
         pendingOverlayAfterCapture = null
         rideDetectionCoordinator.invalidateCardCache("session_finished")
         Log.d("TripValueOCR", "Overlay Cleared reason=session_finished")
@@ -1213,7 +1314,9 @@ class OcrCaptureService : Service() {
             fareTrust = FareTrust.ACCESSIBILITY,
             isCashPayment = pending.isCashPayment
         )
-        val resolvedCash = resolvePaymentBeforeShow(parsedRide)
+        val resolvedCash = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.PAYMENT_DETECTION) {
+            resolvePaymentBeforeShow(parsedRide)
+        }
         Log.d(
             "TripValueOCR",
             "COMPACT_PENDING_OFFER source=$source fare=${pending.fare} " +
@@ -2025,6 +2128,7 @@ class OcrCaptureService : Service() {
         parsed: ParsedRide,
         compactForceReplace: Boolean = false
     ) {
+        RidePipelineProfiler.measure(RidePipelineProfiler.Stage.VALIDATION) {
         val presentedRide = PresentedRideStore.snapshotFresh()
         val isSwappedRepeat = presentedRide != null &&
             kotlin.math.abs(parsed.fare - presentedRide.fare) <= 0.05 &&
@@ -2155,8 +2259,10 @@ class OcrCaptureService : Service() {
             )
             return
         }
+        }
 
         val totalDistance = parsed.pickup + parsed.trip
+        val calculationStartNs = System.nanoTime()
         val evaluation = evaluationSettings()
         val evaluatedDistance = if (parsed.isReservation) {
             parsed.trip
@@ -2170,6 +2276,10 @@ class OcrCaptureService : Service() {
         // حماية أخيرة: لو السعر كبير بشكل مش منطقي مقارنة بالمسافة، غالبًا OCR غلط.
         // مثال 480 من تقييم 4.80 أو 257 من عنوان.
         if (!parsed.isReservation && parsed.fare >= 250.0 && totalDistance < 10.0) {
+            RidePipelineProfiler.addStageDuration(
+                RidePipelineProfiler.Stage.CALCULATION,
+                (System.nanoTime() - calculationStartNs) / 1_000_000L
+            )
             Log.d("TripValueOCR", "REJECTED_SUSPICIOUS_FARE fare=${parsed.fare} total=$totalDistance rate=$rate")
             return
         }
@@ -2182,6 +2292,10 @@ class OcrCaptureService : Service() {
                 parsed.tripMinutes != null &&
                 parsed.tripMinutes > evaluation.maxTripMinutes
         val isGood = rate >= evaluation.minimumRate && !timeRejected
+        RidePipelineProfiler.addStageDuration(
+            RidePipelineProfiler.Stage.CALCULATION,
+            (System.nanoTime() - calculationStartNs) / 1_000_000L
+        )
 
         val key = offerPresentationKey(parsed)
         val now = System.currentTimeMillis()
@@ -2212,7 +2326,9 @@ class OcrCaptureService : Service() {
                 reservationMissingFrames = 0
             }
 
-            val resolvedCash = resolvePaymentBeforeShow(parsed)
+            val resolvedCash = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.PAYMENT_DETECTION) {
+                resolvePaymentBeforeShow(parsed)
+            }
             val presentationRide = parsed.copy(isCashPayment = resolvedCash)
             Log.d(
                 "TripValueOCR",
@@ -2256,6 +2372,7 @@ class OcrCaptureService : Service() {
             // NotificationManager may block for seconds on a busy device, so
             // enqueue the overlay first and publish the secondary notification
             // only afterwards.
+            clearSessionOcrFailures()
             showTopOverlay(
                 isGood = isGood,
                 fare = presentationRide.fare,
@@ -3638,6 +3755,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 currentFrameCashPayment = true
                 unconfirmedRide = unconfirmedRide?.copy(isCashPayment = true)
             }
+            mainHandler.post { updateOverlayPaymentBadge(cash) }
         }, "TripValuePaymentReader").start()
     }
 
@@ -3677,14 +3795,21 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             null -> Unit
         }
         if (bitmap != null && fullResult != null && !bitmap.isRecycled) {
-            val cash = detectsArabicCashLabel(bitmap, fullResult, reservationLayout)
-            lastPaymentCardCash = cash
-            currentFrameCashPayment = cash
+            // Sync Tesseract on A04s blocks show for ~2.5s. Defer to the existing
+            // async reader and show the fare decision immediately; badge updates
+            // when PAYMENT_ASYNC_RESULT arrives (does not affect rate math).
+            val generation = if (paymentReaderBusy.get()) {
+                paymentDetectionGeneration
+            } else {
+                paymentDetectionGeneration + 1L
+            }
+            paymentDetectionGeneration = generation
+            detectArabicCashLabelAsync(bitmap, fullResult, generation, reservationLayout)
             Log.d(
                 "TripValueOCR",
-                "PAYMENT_SYNC_RESOLVED cash=$cash reservation=$reservationLayout"
+                "PAYMENT_DEFERRED_ASYNC default=false reservation=$reservationLayout"
             )
-            return cash
+            return false
         }
         lastPaymentCardCash = false
         currentFrameCashPayment = false
@@ -3754,7 +3879,12 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             .lastOrNull()
     }
 
-    private fun parseEnglishOfferCard(raw: String): ParsedRide? {
+    private fun parseEnglishOfferCard(raw: String): ParsedRide? =
+        RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_PARSING) {
+            parseEnglishOfferCardImpl(raw)
+        }
+
+    private fun parseEnglishOfferCardImpl(raw: String): ParsedRide? {
         val text = stripOwnOverlayLines(normalizeText(raw))
         val lower = text.lowercase(Locale.ROOT)
         val hasEnglishProduct = lower.contains("uber") ||
@@ -3900,7 +4030,12 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         return rect.takeIf { it.width() >= 100 && it.height() >= 40 }
     }
 
-    private fun parseReservation(raw: String): ParsedRide? {
+    private fun parseReservation(raw: String): ParsedRide? =
+        RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_PARSING) {
+            parseReservationImpl(raw)
+        }
+
+    private fun parseReservationImpl(raw: String): ParsedRide? {
         if (!looksLikeReservationRequest(raw)) return null
         val text = normalizeReservationDigits(stripOwnOverlayLines(raw))
         val trip = extractReservationTrip(text) ?: return null
@@ -3936,7 +4071,12 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         }
     }
 
-    private fun parseRide(raw: String): ParsedRide? {
+    private fun parseRide(raw: String): ParsedRide? =
+        RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_PARSING) {
+            parseRideImpl(raw)
+        }
+
+    private fun parseRideImpl(raw: String): ParsedRide? {
         val text = normalizeText(raw)
 
         if (!looksLikeRideRequest(text)) {
@@ -4404,6 +4544,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 Log.d("TripValueOCR", "OVERLAY_SHOW_CANCELLED_STALE_REQUEST")
                 return@postAtFrontOfQueue
             }
+            val buildStartNs = System.nanoTime()
             try {
                 removeOverlay()
 
@@ -4673,8 +4814,18 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     y = 18
                 }
 
+                RidePipelineProfiler.addStageDuration(
+                    RidePipelineProfiler.Stage.NOTIFICATION_BUILD,
+                    (System.nanoTime() - buildStartNs) / 1_000_000L
+                )
+                val displayStartNs = System.nanoTime()
                 windowManager?.addView(root, params)
+                RidePipelineProfiler.addStageDuration(
+                    RidePipelineProfiler.Stage.NOTIFICATION_DISPLAY,
+                    (System.nanoTime() - displayStartNs) / 1_000_000L
+                )
                 Log.d("TripValueOCR", "OVERLAY_WINDOW_ADDED generation=$requestedGeneration")
+                RidePipelineProfiler.finishAndLogReport("overlay_shown", this)
                 overlayActionInProgress = false
                 lastOverlayShownAtMs = SystemClock.elapsedRealtime()
                 val activeAutoHideMs = if (isReservation) {
@@ -4752,13 +4903,15 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         ocrText: String? = null,
         reservationLayout: Boolean = ride.isReservation
     ) {
-        val resolvedCash = resolvePaymentBeforeShow(
+        val resolvedCash = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.PAYMENT_DETECTION) {
+            resolvePaymentBeforeShow(
             ride,
             ocrText = ocrText,
             bitmap = bitmap,
             fullResult = fullResult,
             reservationLayout = reservationLayout
         )
+        }
         pendingOverlayAfterCapture = ride.copy(
             isCashPayment = resolvedCash,
             tripMinutes = ride.tripMinutes ?: currentFrameTripMinutes
@@ -4795,10 +4948,22 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
 
         try {
             if (view != null) {
+                val dismissStartNs = System.nanoTime()
                 windowManager?.removeViewImmediate(view)
+                RidePipelineProfiler.addStageDuration(
+                    RidePipelineProfiler.Stage.NOTIFICATION_DISMISSAL,
+                    (System.nanoTime() - dismissStartNs) / 1_000_000L
+                )
+                RidePipelineProfiler.finishAndLogReport("overlay_dismissed", this)
                 Log.d("TripValueOCR", "OVERLAY_WINDOW_REMOVED")
             } else if (closeView != null) {
+                val dismissStartNs = System.nanoTime()
                 windowManager?.removeViewImmediate(closeView)
+                RidePipelineProfiler.addStageDuration(
+                    RidePipelineProfiler.Stage.NOTIFICATION_DISMISSAL,
+                    (System.nanoTime() - dismissStartNs) / 1_000_000L
+                )
+                RidePipelineProfiler.finishAndLogReport("overlay_dismissed", this)
                 Log.d("TripValueOCR", "OVERLAY_CLOSE_VIEW_REMOVED")
             }
         } catch (error: Exception) {

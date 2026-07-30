@@ -28,7 +28,10 @@ object PerformanceManager {
             val appContext = context.applicationContext
             cache = PerformanceCache(appContext)
             profile = loadOrAnalyze(appContext)
-            profile?.let { PerformanceOptimizer.apply(it) }
+            profile?.let {
+                PerformanceOptimizer.apply(it)
+                refreshAdaptiveParams(appContext)
+            }
             registerConfigWatcher(appContext)
             initialized = true
             logLoadedStrategies()
@@ -47,6 +50,20 @@ object PerformanceManager {
     fun getOptimizerSettings(): PerformanceOptimizer.Settings? =
         profile?.let { PerformanceOptimizer.getSettings() }
 
+    fun getAdaptiveParams(): AdaptivePerformanceEngine.Params? =
+        AdaptivePerformanceEngine.current()
+
+    fun refreshAdaptiveParams(context: Context? = null) {
+        val perf = profile ?: return
+        val device = ProfileManager.getProfile()
+            ?: context?.let { ctx ->
+                ScreenMetrics.toDeviceProfile(ScreenMetrics.collect(ctx.applicationContext))
+            }
+            ?: return
+        val effectiveProfile = perf.copy(tier = PerformanceOptimizer.getCurrentTier())
+        AdaptivePerformanceEngine.refresh(effectiveProfile, device, preserveRuntimeNudge = true)
+    }
+
     fun shouldSkipFullScreenWhenCalibrated(): Boolean {
         val strategy = getOcrStrategy() ?: return false
         return !strategy.useFullScreenScan && ProfileManager.hasCalibration()
@@ -64,6 +81,7 @@ object PerformanceManager {
         cache.save(rebuilt)
         cache.saveFingerprint(rebuilt.cacheFingerprint())
         PerformanceOptimizer.apply(rebuilt)
+        refreshAdaptiveParams(context.applicationContext)
         logLoadedStrategies()
         Log.d(TAG, "Performance profile rebuilt ${rebuilt.logSummary()}")
         return rebuilt
@@ -140,5 +158,6 @@ object PerformanceManager {
         RuntimeMonitor.resetForTests()
         MemoryMonitor.resetForTests()
         CPUOptimizer.resetForTests()
+        AdaptivePerformanceEngine.resetForTests()
     }
 }
