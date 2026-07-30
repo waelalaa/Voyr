@@ -568,6 +568,7 @@ class MyAccessibilityService : AccessibilityService() {
             if (offerCardFirstSeenAtMs == 0L) {
                 offerCardFirstSeenAtMs = android.os.SystemClock.elapsedRealtime()
                 Log.d(TAG, "OFFER_CARD_FIRST_SEEN")
+                RidePipelineProfiler.markOfferFirstSeen(offerCardFirstSeenAtMs)
                 RidePipelineProfiler.beginRideSession("first_seen_${offerCardFirstSeenAtMs}")
                 OcrCaptureService.requestImmediateCaptureOnOfferFirstSeen()
             }
@@ -910,6 +911,7 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun cacheAccessibilityOffer(rawText: String): PendingRide? {
+        RidePipelineProfiler.recordRideDetectionToParseStart()
         val ride = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_PARSING) {
             parseAccessibilityOffer(rawText)
         } ?: return null
@@ -917,7 +919,7 @@ class MyAccessibilityService : AccessibilityService() {
         val isNewOffer = isNewAccessibilityOffer(ride)
 
         if (isNewOffer) {
-            RidePipelineProfiler.beginRideSession(key)
+            RidePipelineProfiler.updateSessionKey(key)
             // Wipe previous session caches first, then bind this offer to a
             // brand-new session before writing PendingRide.
             RideSessionManager.startNewSession("accessibility_new_offer")
