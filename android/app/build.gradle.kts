@@ -9,6 +9,10 @@ android {
     compileSdk = flutter.compileSdkVersion.toInt()
     ndkVersion = flutter.ndkVersion
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -24,13 +28,35 @@ android {
         targetSdk = flutter.targetSdkVersion.toInt()
         versionCode = flutter.versionCode.toInt()
         versionName = flutter.versionName
+        // Set to release keystore cert SHA-256 (hex, no colons) before shipping.
+        // See SECURITY.md — keytool -list -v -keystore your-release.jks
+        buildConfigField(
+            "String",
+            "EXPECTED_SIGNATURE_SHA256",
+            "\"\"",
+        )
     }
 
     buildTypes {
+        debug {
+            isDebuggable = true
+            buildConfigField("String", "EXPECTED_SIGNATURE_SHA256", "\"\"")
+        }
         release {
             signingConfig = signingConfigs.getByName("debug")
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            // Replace PLACEHOLDER with your release certificate SHA-256 (uppercase hex).
+            buildConfigField(
+                "String",
+                "EXPECTED_SIGNATURE_SHA256",
+                "\"PLACEHOLDER_RELEASE_CERT_SHA256\"",
+            )
         }
     }
 

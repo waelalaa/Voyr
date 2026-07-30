@@ -35,12 +35,16 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   }
 
   String _formatEntry(String entry) {
-    const marker = '| PERF_DIAGNOSTICS |';
-    final markerIndex = entry.indexOf(marker);
-    if (markerIndex < 0) return entry;
-    final prefix = entry.substring(0, markerIndex + marker.length);
-    final body = entry.substring(markerIndex + marker.length).replaceAll('\u001e', '\n');
-    return '$prefix\n$body';
+    const markers = ['| PERF_DIAGNOSTICS |', '| SEC_DIAGNOSTICS |'];
+    for (final marker in markers) {
+      final markerIndex = entry.indexOf(marker);
+      if (markerIndex < 0) continue;
+      final prefix = entry.substring(0, markerIndex + marker.length);
+      final body =
+          entry.substring(markerIndex + marker.length).replaceAll('\u001e', '\n');
+      return '$prefix\n$body';
+    }
+    return entry;
   }
 
   Future<void> _load() async {
@@ -129,8 +133,8 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
                 children: [
                   Text(
                     ar
-                        ? 'يسجل أحداث قبول Uber وتقارير أداء كل رحلة (توقيت المراحل، الذاكرة، عنق الزجاجة). لا يحفظ صورًا أو عناوين.'
-                        : 'Logs Uber acceptance events and per-ride Performance Diagnostics (stage timings, memory, bottlenecks). No screenshots or addresses are saved.',
+                        ? 'يسجل أحداث قبول Uber وتقارير أداء كل رحلة وتقرير أمان عند التحديث (توقيع APK، الجذر، المحاكي، Frida). لا يحفظ صورًا أو عناوين.'
+                        : 'Logs Uber acceptance events, per-ride Performance Diagnostics, and a Security Diagnostics snapshot on refresh (APK signature, root, emulator, Frida). No screenshots or addresses are saved.',
                     style: const TextStyle(color: Color(0xFF91A4B7)),
                   ),
                   const SizedBox(height: 12),

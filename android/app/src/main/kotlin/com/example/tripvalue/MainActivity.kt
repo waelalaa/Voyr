@@ -12,12 +12,21 @@ import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import android.os.Handler
 import android.os.Looper
+import com.example.tripvalue.security.SecurityDiagnostics
+import com.example.tripvalue.security.SecurityGuard
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Background security checks — never blocks UI or accessibility pipeline.
+        SecurityGuard.initialize(applicationContext)
+    }
+
     companion object {
         private const val OCR_CHANNEL = "com.tripvalue.app/ocr_monitor"
         private const val RIDE_EVENTS_CHANNEL = "com.tripvalue.app/ride_events"
@@ -91,6 +100,10 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "getAcceptanceDiagnostics" -> {
+                    AcceptanceDiagnostics.appendSecurityReport(
+                        this,
+                        SecurityDiagnostics.collect(this),
+                    )
                     result.success(AcceptanceDiagnostics.read(this))
                 }
 

@@ -76,7 +76,16 @@ object AcceptanceDiagnostics {
 
     /** Multi-line performance report; lines joined with RS so entry storage stays one row. */
     fun appendPerformanceReport(context: Context, report: String) {
+        appendMultiLineReport(context, "PERF_DIAGNOSTICS", report)
+    }
+
+    /** Multi-line security report; appended on each diagnostics refresh. */
+    fun appendSecurityReport(context: Context, report: String) {
+        appendMultiLineReport(context, "SEC_DIAGNOSTICS", report)
+    }
+
+    private fun appendMultiLineReport(context: Context, event: String, report: String) {
         val body = report.trim().replace("\n", "\u001E")
-        append(context, "PERF_DIAGNOSTICS", body)
+        append(context, event, body)
     }
 }
