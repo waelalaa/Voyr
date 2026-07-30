@@ -4825,6 +4825,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     (System.nanoTime() - displayStartNs) / 1_000_000L
                 )
                 Log.d("TripValueOCR", "OVERLAY_WINDOW_ADDED generation=$requestedGeneration")
+                RidePipelineProfiler.ensureRideSession("overlay_${fare}-${pickup}-${trip}")
                 RidePipelineProfiler.finishAndLogReport("overlay_shown", this)
                 overlayActionInProgress = false
                 lastOverlayShownAtMs = SystemClock.elapsedRealtime()

@@ -8,6 +8,8 @@ import java.util.Locale
 object AcceptanceDiagnostics {
     private const val PREFERENCES_NAME = "TripValueAcceptanceDiagnostics"
     private const val ENTRIES_KEY = "entries"
+    /** Survives entry-buffer eviction; always the most recent completed ride profile. */
+    private const val LATEST_PERF_KEY = "latest_perf_diagnostics"
     // Keep enough history to cover a full working day. The old 100-entry
     // limit could be exhausted in under a minute by repeated accessibility
     // snapshots, which erased the accept/reject evidence we actually need.
@@ -54,13 +56,23 @@ object AcceptanceDiagnostics {
 
     fun read(context: Context): List<String> {
         synchronized(lock) {
-            return context
-                .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+            val preferences = context.getSharedPreferences(
+                PREFERENCES_NAME,
+                Context.MODE_PRIVATE
+            )
+            val entries = preferences
                 .getString(ENTRIES_KEY, "")
                 .orEmpty()
                 .lineSequence()
                 .filter { it.isNotBlank() }
-                .toList()
+                .filterNot { isPerfDiagnosticsLine(it) }
+                .toMutableList()
+
+            val latestPerf = preferences.getString(LATEST_PERF_KEY, null)?.trim().orEmpty()
+            if (latestPerf.isNotEmpty()) {
+                entries.add(0, formatLatestPerfEntry(latestPerf))
+            }
+            return entries
         }
     }
 
@@ -70,13 +82,33 @@ object AcceptanceDiagnostics {
                 .getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .remove(ENTRIES_KEY)
+                .remove(LATEST_PERF_KEY)
                 .apply()
         }
     }
 
     /** Multi-line performance report; lines joined with RS so entry storage stays one row. */
     fun appendPerformanceReport(context: Context, report: String) {
-        appendMultiLineReport(context, "PERF_DIAGNOSTICS", report)
+        val trimmed = report.trim()
+        if (trimmed.isEmpty()) return
+        synchronized(lock) {
+            val preferences = context.getSharedPreferences(
+                PREFERENCES_NAME,
+                Context.MODE_PRIVATE
+            )
+            preferences.edit().putString(LATEST_PERF_KEY, trimmed).apply()
+
+            val entries = preferences
+                .getString(ENTRIES_KEY, "")
+                .orEmpty()
+                .lineSequence()
+                .filter { it.isNotBlank() }
+                .filterNot { isPerfDiagnosticsLine(it) }
+                .toMutableList()
+            entries.add(formatPerfEntry(trimmed))
+            val retained = entries.takeLast(MAX_ENTRIES)
+            preferences.edit().putString(ENTRIES_KEY, retained.joinToString("\n")).apply()
+        }
     }
 
     /** Multi-line security report; appended on each diagnostics refresh. */
@@ -87,5 +119,23 @@ object AcceptanceDiagnostics {
     private fun appendMultiLineReport(context: Context, event: String, report: String) {
         val body = report.trim().replace("\n", "\u001E")
         append(context, event, body)
+    }
+
+    private fun isPerfDiagnosticsLine(line: String): Boolean =
+        line.contains("| PERF_DIAGNOSTICS |")
+
+    private fun formatPerfEntry(report: String): String {
+        val timestamp =
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val body = report.replace("\n", "\u001E")
+        return "$timestamp | PERF_DIAGNOSTICS | $body"
+    }
+
+    /** Latest ride perf is pinned at index 0 when diagnostics are read. */
+    private fun formatLatestPerfEntry(report: String): String {
+        val timestamp =
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+        val body = report.replace("\n", "\u001E")
+        return "$timestamp | LATEST_PERF_DIAGNOSTICS | $body"
     }
 }
