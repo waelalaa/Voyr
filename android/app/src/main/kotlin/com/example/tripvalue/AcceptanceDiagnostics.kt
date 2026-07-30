@@ -47,6 +47,14 @@ object AcceptanceDiagnostics {
             ) {
                 return
             }
+            if (
+                (event == "PAYMENT_SCAN_STARTED" || event == "PAYMENT_NOT_FOUND") &&
+                entries.takeLast(NOISY_DEDUP_WINDOW).any {
+                    it.endsWith("| $event | $safeDetails")
+                }
+            ) {
+                return
+            }
 
             entries.add(line)
             val retained = entries.takeLast(MAX_ENTRIES)

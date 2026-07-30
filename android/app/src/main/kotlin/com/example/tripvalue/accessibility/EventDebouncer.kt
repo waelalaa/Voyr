@@ -20,7 +20,18 @@ class EventDebouncer(
 
     /** @return true when this content should be processed (not a duplicate). */
     fun shouldProcess(contentHash: Int, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
-        if (contentHash == lastContentHash && nowMs - lastProcessedAtMs < minIntervalMs) {
+        if (contentHash == 0) {
+            lastContentHash = contentHash
+            lastProcessedAtMs = nowMs
+            return true
+        }
+        // Same flattened screen text = same physical card; never re-walk the
+        // tree until session reset even if the min interval has elapsed.
+        if (contentHash == lastContentHash) {
+            RidePipelineProfiler.incrementDebouncerSkips()
+            return false
+        }
+        if (nowMs - lastProcessedAtMs < minIntervalMs) {
             RidePipelineProfiler.incrementDebouncerSkips()
             return false
         }

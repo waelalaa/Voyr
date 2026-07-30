@@ -218,6 +218,8 @@ class OcrCaptureService : Service() {
                 service.suppressedFare = Double.NaN
                 service.suppressedPickup = Double.NaN
                 service.suppressedTrip = Double.NaN
+                service.sessionFullOcrUsed = false
+                service.isProcessing = false
                 service.clearOfferPresentationGate("new_accessibility_offer")
                 service.resetOcrContentDedupState("new_accessibility_offer")
                 service.rideDetectionCoordinator.invalidateCardCache("new_accessibility_offer")
@@ -228,6 +230,9 @@ class OcrCaptureService : Service() {
                     "New Ride Detected session=${RideSessionManager.currentSessionId()}"
                 )
 
+                if (showAccessibilityOfferIfComplete("accessibility_offer")) {
+                    return@postAtFrontOfQueue
+                }
                 if (service.isCompactScreen()) {
                     service.showCompactPendingOfferFromStore("accessibility_offer")
                 } else {
@@ -295,6 +300,11 @@ class OcrCaptureService : Service() {
             // regular capture loop owns subsequent frames.
             if (service.overlayView != null || service.overlayCloseView != null) return
             if (service.isProcessing || now - service.lastFastScanBurstAtMs < 250L) return
+            if (MyAccessibilityService.shouldSkipOcrForCompleteA11yOffer()) {
+                Log.d("TripValueOCR", "A11Y_PARSE_COMPLETE_SKIP_OCR source=fast_scan_burst")
+                showAccessibilityOfferIfComplete("fast_scan_burst")
+                return
+            }
             if (!service.shouldWakeOcrFromAccessibility()) {
                 Log.d("TripValueOCR", "FAST_SCAN_BURST_SKIPPED_UNCHANGED_A11Y")
                 return
@@ -309,9 +319,31 @@ class OcrCaptureService : Service() {
         fun requestImmediateCaptureOnOfferFirstSeen() {
             val service = activeInstance ?: return
             if (service.overlayView != null || service.overlayCloseView != null) return
+            if (MyAccessibilityService.shouldSkipOcrForCompleteA11yOffer()) {
+                Log.d("TripValueOCR", "A11Y_PARSE_COMPLETE_SKIP_OCR source=offer_first_seen")
+                showAccessibilityOfferIfComplete("offer_first_seen")
+                return
+            }
             service.consecutiveNoCardFrames = 0
             service.handler.post { service.captureAndAnalyze() }
             Log.d("TripValueOCR", "OFFER_FIRST_SEEN_IMMEDIATE_CAPTURE")
+        }
+
+        /**
+         * Present the overlay directly from accessibility when fare, distances,
+         * and payment are already known — max one OCR per ride.
+         */
+        fun showAccessibilityOfferIfComplete(source: String): Boolean {
+            if (!MyAccessibilityService.shouldSkipOcrForCompleteA11yOffer()) return false
+            val service = activeInstance ?: return false
+            service.mainHandler.post {
+                if (service.isCompactScreen()) {
+                    service.showCompactPendingOfferFromStore(source)
+                } else {
+                    service.showPendingOfferFromAccessibility(source)
+                }
+            }
+            return true
         }
     }
 
@@ -332,8 +364,37 @@ class OcrCaptureService : Service() {
     private lateinit var handler: Handler
     private val ocrCallbackExecutor = Executor { command -> handler.post(command) }
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var overlayWatchdogRunnable: Runnable? = null
+    private val scanLoopRunnable = object : Runnable {
+        override fun run() {
+            captureAndAnalyze()
+            val adaptive = PerformanceManager.getAdaptiveParams()
+            val perfSettings = PerformanceManager.getOptimizerSettings()
+            val idleMs = adaptive?.effectiveIdleScanIntervalMs()
+                ?: perfSettings?.idleScanIntervalMs
+                ?: 120L
+            val overlayMs = adaptive?.overlayScanIntervalMs
+                ?: perfSettings?.overlayScanIntervalMs
+                ?: 100L
+            val noCardMs = adaptive?.effectiveNoCardScanIntervalMs()
+                ?: perfSettings?.noCardScanIntervalMs
+                ?: 220L
+            handler.postDelayed(
+                this,
+                when {
+                    isDecisionOverlayVisible() && currentOverlayIsReservation -> 180L
+                    isDecisionOverlayVisible() && overlayShownWithValidParse ->
+                        OVERLAY_STABLE_SCAN_INTERVAL_MS
+                    isDecisionOverlayVisible() -> overlayMs
+                    consecutiveNoCardFrames >= 4 -> noCardMs
+                    else -> idleMs
+                }
+            )
+        }
+    }
 
     private var isProcessing = false
+    private var sessionFullOcrUsed = false
     private var lastKey = ""
     private var lastSentAt = 0L
     private var lastDebugSavedAt = 0L
@@ -440,6 +501,8 @@ class OcrCaptureService : Service() {
         // Load the generic digit classifier before the first Uber card. The
         // first real offer must not pay the asset decoding/warm-up cost.
         handler.post { ArabicDigitImageReader.preload(this) }
+        // Pre-warm Arabic Tesseract so payment-crop reads avoid 10+ s cold init.
+        handler.post { TesseractPriceReader.warmUp(this) }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -531,43 +594,7 @@ class OcrCaptureService : Service() {
             handler
         )
 
-        handler.postDelayed(object : Runnable {
-            override fun run() {
-                captureAndAnalyze()
-                val adaptive = PerformanceManager.getAdaptiveParams()
-                val perfSettings = PerformanceManager.getOptimizerSettings()
-                val idleMs = adaptive?.effectiveIdleScanIntervalMs()
-                    ?: perfSettings?.idleScanIntervalMs
-                    ?: 120L
-                val overlayMs = adaptive?.overlayScanIntervalMs
-                    ?: perfSettings?.overlayScanIntervalMs
-                    ?: 100L
-                val noCardMs = adaptive?.effectiveNoCardScanIntervalMs()
-                    ?: perfSettings?.noCardScanIntervalMs
-                    ?: 220L
-                handler.postDelayed(
-                    this,
-                    when {
-                        // A reservation details page is static. Watching it
-                        // with full-screen ML Kit every ~120 ms needlessly
-                        // competes with Uber's map while the banner is open.
-                        isDecisionOverlayVisible() && currentOverlayIsReservation -> 180L
-                        isDecisionOverlayVisible() && overlayShownWithValidParse -> OVERLAY_STABLE_SCAN_INTERVAL_MS
-                        isDecisionOverlayVisible() -> overlayMs
-                        // Full-screen ML Kit competes with Uber's live map for
-                        // memory bandwidth/GPU resources on low-end phones.
-                        // Accessibility wakes us immediately for visible
-                        // offers; this is only the no-signal safety fallback.
-                        // Some Uber card variants emit no useful
-                        // Accessibility event. Keep the fallback responsive
-                        // enough to catch those short-lived offers without
-                        // returning to the old continuous 120 ms scan.
-                        consecutiveNoCardFrames >= 4 -> noCardMs
-                        else -> idleMs
-                    }
-                )
-            }
-        }, 80)
+        handler.postDelayed(scanLoopRunnable, 80)
     }
 
     private fun captureAndAnalyze() {
@@ -610,6 +637,25 @@ class OcrCaptureService : Service() {
                 return
             }
 
+            if (
+                MyAccessibilityService.shouldSkipOcrForCompleteA11yOffer() &&
+                    !sessionFullOcrUsed
+            ) {
+                Log.d("TripValueOCR", "A11Y_PARSE_COMPLETE_SKIP_OCR source=capture_loop")
+                sessionFullOcrUsed = true
+                showAccessibilityOfferIfComplete("capture_loop")
+                isProcessing = false
+                bitmap.recycle()
+                return
+            }
+
+            if (sessionFullOcrUsed && overlayShownWithValidParse) {
+                Log.d("TripValueOCR", "OCR_SKIPPED_SESSION_ALREADY_ANALYZED")
+                isProcessing = false
+                bitmap.recycle()
+                return
+            }
+
             val adaptive = PerformanceManager.getAdaptiveParams()
             val minOcrInterval = adaptive?.effectiveOcrMinIntervalMs() ?: 120L
             val nowMs = SystemClock.elapsedRealtime()
@@ -633,8 +679,11 @@ class OcrCaptureService : Service() {
 
             if (shouldSkipFullOcrForFreshAccessibility(adaptive)) {
                 Log.d("TripValueOCR", "ADAPTIVE_SKIP_FULL_OCR a11y_fresh failures=$sessionOcrFailureCount")
+                sessionFullOcrUsed = true
                 if (isCompactScreen(bitmap.height)) {
                     showCompactPendingOfferFromStore("adaptive_skip_ocr")
+                } else {
+                    showPendingOfferFromAccessibility("adaptive_skip_ocr")
                 }
                 isProcessing = false
                 bitmap.recycle()
@@ -663,6 +712,7 @@ class OcrCaptureService : Service() {
             }
 
             lastFullOcrStartedAtMs = nowMs
+            sessionFullOcrUsed = true
             recordMlKitExecutionStarted(frameContentHash)
             val ocrFrameStartedAt = SystemClock.elapsedRealtime()
             recognizer.process(InputImage.fromBitmap(bitmap, 0))
@@ -1328,27 +1378,58 @@ class OcrCaptureService : Service() {
 
     /** Full per-ride wipe used when an offer session ends (card gone / dismiss). */
     private fun resetOcrRideSessionState() {
+        isProcessing = false
+        sessionFullOcrUsed = false
+        lastFastScanBurstAtMs = 0L
+        overlayActionInProgress = false
+        overlayDismissQueued = false
+        overlaySuppressedForCapture = false
+        overlayMissingCardFrames = 0
+        lastOverlayShownAtMs = 0L
+        overlayDismissedAtMs = 0L
+        overlayHoldUntilMs = 0L
+        paymentDetectionGeneration += 1L
+        currentFrameTripMinutes = null
+        currentOverlayIsEnglishOffer = false
+        displayedReservationKey = ""
+        displayedReservationTrip = null
+        reservationMissingFrames = 0
+        overlayAutoHideRunnable?.let(mainHandler::removeCallbacks)
+        overlayAutoHideRunnable = null
+        overlayWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        overlayWatchdogRunnable = null
         clearOfferPresentationGate("session_finished")
         resetOcrContentDedupState("session_finished")
+        PaymentCache.clear()
+        lastPaymentCardCash = null
+        lastPaymentCardKey = ""
         suppressOverlayUntilMs = 0L
         suppressedFare = Double.NaN
         suppressedPickup = Double.NaN
         suppressedTrip = Double.NaN
         consecutiveNoCardFrames = 0
-        overlayMissingCardFrames = 0
         sessionOcrFailureCount = 0
         lastFullOcrStartedAtMs = 0L
         pendingOverlayAfterCapture = null
         rideDetectionCoordinator.invalidateCardCache("session_finished")
+        Log.d("TripValueOCR", "FULL_RESET reason=session_finished")
+        Log.d("TripValueOCR", "LIFECYCLE_RESET reason=session_finished")
         Log.d("TripValueOCR", "Overlay Cleared reason=session_finished")
     }
 
     private fun finishCurrentRideSession(reason: String) {
-        // Single authoritative wipe: session manager runs OCR + a11y clear hooks
-        // and empties Pending/Presented stores. Do not also post notifyOfferCardGone
-        // (that async discard can delete a brand-new pending offer that arrives
-        // a few ms later).
         RideSessionManager.finishSession(reason)
+    }
+
+    /** Auto-hide / card-gone: end session so Ride #2 cannot inherit stale gates. */
+    private fun finishSessionAfterOverlayHidden(reason: String) {
+        if (
+            RideSessionManager.isActive() ||
+            lastKey.isNotEmpty() ||
+            PendingRideStore.hasFresh()
+        ) {
+            finishCurrentRideSession(reason)
+        }
     }
 
     private fun offerPresentationKey(parsed: ParsedRide): String =
@@ -1450,6 +1531,52 @@ class OcrCaptureService : Service() {
         Log.d(
             "TripValueOCR",
             "COMPACT_PENDING_OFFER source=$source fare=${pending.fare} " +
+                "pickup=${pending.pickup} trip=${pending.trip}"
+        )
+        handleParsedRide(
+            parsedRide,
+            compactForceReplace = replacingOffer
+        )
+    }
+
+    /** All phones: present a fully parsed accessibility offer without OCR. */
+    private fun showPendingOfferFromAccessibility(source: String) {
+        val pending = PendingRideStore.snapshotFresh()?.takeIf { !it.isReservation }
+            ?: MyAccessibilityService.getFreshAccessibilityOffer()?.takeIf { !it.isReservation }
+        if (pending == null) {
+            handler.post { captureAndAnalyze() }
+            return
+        }
+        val overlayVisible = overlayView != null || overlayCloseView != null
+        val replacingOffer = overlayVisible &&
+            (
+                lastOverlayFare.isNaN() ||
+                    kotlin.math.abs(pending.fare - lastOverlayFare) > 0.08 ||
+                    kotlin.math.abs(pending.pickup - lastOverlayPickup) > 0.20 ||
+                    kotlin.math.abs(pending.trip - lastOverlayTrip) > 0.20
+                )
+        if (replacingOffer) {
+            clearOfferPresentationGate("accessibility_new_offer")
+            removeOverlay()
+        }
+        RideSessionManager.ensureActiveSession("accessibility_pending_offer")
+        RideSessionManager.updateState(
+            RideSessionState.ANALYZING,
+            "accessibility source=$source fare=${pending.fare}"
+        )
+        val parsedRide = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_OBJECT_CREATION) {
+            ParsedRide(
+                fare = pending.fare,
+                pickup = pending.pickup,
+                trip = pending.trip,
+                requiresSecondFrame = false,
+                fareTrust = FareTrust.ACCESSIBILITY,
+                isCashPayment = pending.isCashPayment
+            )
+        }
+        Log.d(
+            "TripValueOCR",
+            "ACCESSIBILITY_PENDING_OFFER source=$source fare=${pending.fare} " +
                 "pickup=${pending.pickup} trip=${pending.trip}"
         )
         handleParsedRide(
@@ -3966,24 +4093,41 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         fullResult: Text? = null,
         reservationLayout: Boolean = parsed.isReservation
     ): PaymentResolution {
+        PaymentCache.snapshot()?.let { cached ->
+            logPaymentResolved(
+                isCash = cached.isCash,
+                source = cached.source,
+                detectionMs = cached.detectionLatencyMs
+            )
+            rememberResolvedPayment(cached.isCash, cached.source)
+            return if (cached.isCash) PaymentResolution.ConfirmedCash else PaymentResolution.ConfirmedCard
+        }
         if (parsed.isCashPayment) {
-            rememberResolvedPayment(true)
+            logPaymentResolved(isCash = true, source = "OCR", detectionMs = paymentDetectionLatencyMs())
+            rememberResolvedPayment(true, "OCR")
             return PaymentResolution.ConfirmedCash
         }
         ocrText?.let { text ->
             if (detectsCashPayment(text)) {
-                rememberResolvedPayment(true)
+                logPaymentResolved(isCash = true, source = "OCR", detectionMs = paymentDetectionLatencyMs())
+                rememberResolvedPayment(true, "OCR")
                 return PaymentResolution.ConfirmedCash
             }
             if (detectsElectronicPayment(text)) {
-                rememberResolvedPayment(false)
+                logPaymentResolved(isCash = false, source = "OCR", detectionMs = paymentDetectionLatencyMs())
+                rememberResolvedPayment(false, "OCR")
                 return PaymentResolution.ConfirmedCard
             }
         }
         MyAccessibilityService.parsePaymentMethodFromScreenText(
             MyAccessibilityService.getLatestOfferScreenText()
         )?.let { resolved ->
-            rememberResolvedPayment(resolved)
+            logPaymentResolved(
+                isCash = resolved,
+                source = "Accessibility",
+                detectionMs = paymentDetectionLatencyMs()
+            )
+            rememberResolvedPayment(resolved, "Accessibility")
             return if (resolved) PaymentResolution.ConfirmedCash else PaymentResolution.ConfirmedCard
         }
         lastPaymentCardCash?.let { cached ->
@@ -3992,6 +4136,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         if (bitmap != null && fullResult != null && !bitmap.isRecycled) {
             val generation = paymentDetectionGeneration + 1L
             paymentDetectionGeneration = generation
+            val tessStartedAt = SystemClock.elapsedRealtime()
             detectArabicCashLabelBlocking(
                 bitmap,
                 fullResult,
@@ -3999,7 +4144,13 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 timeoutMs = 150L,
                 generation = generation
             )?.let { tessCash ->
-                rememberResolvedPayment(tessCash)
+                val detectionMs = paymentDetectionLatencyMs(tessStartedAt)
+                logPaymentResolved(
+                    isCash = tessCash,
+                    source = "Tesseract",
+                    detectionMs = detectionMs
+                )
+                rememberResolvedPayment(tessCash, "Tesseract")
                 return if (tessCash) PaymentResolution.ConfirmedCash else PaymentResolution.ConfirmedCard
             }
         }
@@ -4008,16 +4159,44 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             MyAccessibilityService.getLatestOfferScreenText()
         )?.let { resolved ->
             Log.d("TripValueOCR", "PAYMENT_LAST_RESORT_A11Y cash=$resolved")
-            rememberResolvedPayment(resolved)
+            logPaymentResolved(
+                isCash = resolved,
+                source = "Accessibility",
+                detectionMs = paymentDetectionLatencyMs()
+            )
+            rememberResolvedPayment(resolved, "Accessibility")
             return if (resolved) PaymentResolution.ConfirmedCash else PaymentResolution.ConfirmedCard
         }
         Log.d("TripValueOCR", "PAYMENT_UNRESOLVED pending async completion")
         return PaymentResolution.Pending
     }
 
-    private fun rememberResolvedPayment(isCash: Boolean) {
+    private fun paymentDetectionLatencyMs(sinceMs: Long = 0L): Long {
+        MyAccessibilityService.peekOfferDetectionLatencyMs()?.let { return it }
+        return if (sinceMs > 0L) SystemClock.elapsedRealtime() - sinceMs else 0L
+    }
+
+    private fun logPaymentResolved(isCash: Boolean, source: String, detectionMs: Long) {
+        val event = if (isCash) "PAYMENT_FOUND_CASH" else "PAYMENT_FOUND_CARD"
+        Log.d(
+            "TripValueOCR",
+            "$event PAYMENT_SOURCE=$source PAYMENT_DETECTION_TIME=${detectionMs}ms"
+        )
+        AcceptanceDiagnostics.append(
+            this,
+            event,
+            "source=$source detectionMs=$detectionMs"
+        )
+    }
+
+    private fun rememberResolvedPayment(isCash: Boolean, source: String = "OCR") {
         lastPaymentCardCash = isCash
         currentFrameCashPayment = isCash
+        PaymentCache.update(
+            isCash = isCash,
+            source = source,
+            detectionLatencyMs = paymentDetectionLatencyMs()
+        )
     }
 
     private fun applyPaymentBadgeToView(
@@ -4092,7 +4271,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 PaymentResolution.ConfirmedCard
             }
             applyPaymentBadgeToView(paymentView, resolution, density)
-            rememberResolvedPayment(isCash)
+            rememberResolvedPayment(isCash, MyAccessibilityService.getCachedPaymentSource() ?: "OCR")
             Log.d("TripValueOCR", "PAYMENT_BADGE_UPDATED cash=$isCash")
             PendingRideStore.snapshotFresh()?.let { pending ->
                 if (
@@ -4150,6 +4329,11 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 if (generation != paymentDetectionGeneration) return@Thread
                 mainHandler.post {
                     if (overlayGenerationAtSchedule != overlayGeneration) return@post
+                    logPaymentResolved(
+                        isCash = cash,
+                        source = "Tesseract",
+                        detectionMs = paymentDetectionLatencyMs()
+                    )
                     updateOverlayPaymentBadge(cash)
                 }
             } catch (error: Exception) {
@@ -4178,6 +4362,11 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             )?.let { resolved ->
                 mainHandler.post {
                     if (overlayGenerationAtSchedule != overlayGeneration) return@post
+                    logPaymentResolved(
+                        isCash = resolved,
+                        source = "Accessibility",
+                        detectionMs = paymentDetectionLatencyMs()
+                    )
                     updateOverlayPaymentBadge(resolved)
                 }
             } ?: scheduleAccessibilityPaymentRetry(overlayGenerationAtSchedule, attempt + 1)
@@ -5204,6 +5393,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     // timer must never hide a newer overlay.
                     if (overlayView === shownOverlay || overlayCloseView === shownClose) {
                         Log.d("TripValueOCR", "OVERLAY_PRIMARY_AUTO_HIDE")
+                        finishSessionAfterOverlayHidden("overlay_auto_hide")
                         animateAndRemoveOverlay(
                             shownOverlay,
                             requestedGeneration,
@@ -5217,16 +5407,21 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                     overlayShowAnimationMs + activeAutoHideMs
                 )
 
-                // Backup watchdog lives on the OCR thread and still requests
-                // removal if the main-thread timer was delayed.
-                handler.postDelayed({
+                overlayWatchdogRunnable?.let { handler.removeCallbacks(it) }
+                val watchdogRunnable = Runnable {
                     mainHandler.post {
                         if (overlayView === shownOverlay || overlayCloseView === shownClose) {
                             Log.d("TripValueOCR", "OVERLAY_WATCHDOG_AUTO_HIDE")
+                            finishSessionAfterOverlayHidden("overlay_watchdog_auto_hide")
                             removeOverlay()
                         }
                     }
-                }, overlayShowAnimationMs + activeAutoHideMs + 500L)
+                }
+                overlayWatchdogRunnable = watchdogRunnable
+                handler.postDelayed(
+                    watchdogRunnable,
+                    overlayShowAnimationMs + activeAutoHideMs + 500L
+                )
             } catch (e: Exception) {
                 pendingPaymentContext?.paymentCrop?.recycle()
                 Log.e("TripValueOCR", "Overlay failed", e)
@@ -5290,6 +5485,8 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
 
         overlayAutoHideRunnable?.let(mainHandler::removeCallbacks)
         overlayAutoHideRunnable = null
+        overlayWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        overlayWatchdogRunnable = null
 
         try {
             if (view != null) {
@@ -5534,6 +5731,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         pendingOverlayAfterCapture = null
         mainHandler.removeCallbacksAndMessages(null)
         if (::handler.isInitialized) {
+            handler.removeCallbacks(scanLoopRunnable)
             handler.removeCallbacks(tesseractIdleReleaseRunnable)
         }
         TesseractPriceReader.release()

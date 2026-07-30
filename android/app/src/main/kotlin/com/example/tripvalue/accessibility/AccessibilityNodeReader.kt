@@ -12,6 +12,19 @@ import java.util.ArrayDeque
  */
 object AccessibilityNodeReader {
 
+    private val FARE_SIGNAL_REGEX =
+        Regex("""(\d{1,4}(?:\.\d{1,2})?)\s*(?:ج\.?\s*م\.?|egp)""", RegexOption.IGNORE_CASE)
+    private val DISTANCE_SIGNAL_REGEX =
+        Regex("""\((?:لمسافة\s*)?(\d{1,3}(?:\.\d{1,2})?)\s*(?:كلم|كم|km)\)""", RegexOption.IGNORE_CASE)
+    private val PAYMENT_CASH_REGEX = Regex(
+        """cash\s*pay|الدفع\s*نقد|دفع\s*نقد|نقد(?:اً|ا)?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PAYMENT_CARD_REGEX = Regex(
+        """card\s*pay|electronic\s*pay|visa|فيزا|بطاقة|الدفع\s*ال[إi]لكتروني|دفع\s*[إi]لكتروني""",
+        RegexOption.IGNORE_CASE
+    )
+
     data class ClickSnapshot(
         val className: String,
         val eventText: String,
@@ -19,7 +32,11 @@ object AccessibilityNodeReader {
         val clickedText: String
     )
 
-    fun readWindowText(root: AccessibilityNodeInfo?, maxNodes: Int = 350): String {
+    fun readWindowText(
+        root: AccessibilityNodeInfo?,
+        maxNodes: Int = 220,
+        earlyExit: Boolean = true
+    ): String {
         if (root == null) return ""
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         val values = ArrayList<String>(64)
@@ -33,6 +50,9 @@ object AccessibilityNodeReader {
                 node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(values::add)
                 node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                     ?.let(values::add)
+                if (earlyExit && values.size >= 6 && hasCompleteOfferSignals(values)) {
+                    break
+                }
                 for (index in 0 until node.childCount) {
                     node.getChild(index)?.let(queue::addLast)
                 }
@@ -146,6 +166,22 @@ object AccessibilityNodeReader {
     }
 
     fun contentHash(text: String): Int = text.hashCode()
+
+    /** Fare + pickup/trip distances + payment keyword all present in collected text. */
+    fun hasCompleteOfferSignals(textChunks: List<String>): Boolean {
+        if (textChunks.isEmpty()) return false
+        return hasCompleteOfferSignals(textChunks.joinToString(" "))
+    }
+
+    fun hasCompleteOfferSignals(flatText: String): Boolean {
+        if (flatText.isBlank()) return false
+        val hasFare = FARE_SIGNAL_REGEX.containsMatchIn(flatText)
+        val distanceCount = DISTANCE_SIGNAL_REGEX.findAll(flatText).count()
+        val hasPayment =
+            PAYMENT_CASH_REGEX.containsMatchIn(flatText) ||
+                PAYMENT_CARD_REGEX.containsMatchIn(flatText)
+        return hasFare && distanceCount >= 2 && hasPayment
+    }
 
     fun recycleSafely(node: AccessibilityNodeInfo?) {
         if (node == null) return

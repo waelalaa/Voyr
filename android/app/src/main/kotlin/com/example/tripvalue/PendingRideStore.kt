@@ -1,5 +1,7 @@
 package com.example.tripvalue
 
+import android.os.SystemClock
+
 data class PendingRide(
     val fare: Double,
     val pickup: Double,
@@ -92,6 +94,58 @@ object PendingRideStore {
             }
         }
         pending = null
+    }
+
+    /** Merge early-detected payment into a pending ride when fare arrives later. */
+    @Synchronized
+    fun applyCachedPaymentIfFresh() {
+        val ride = pending ?: return
+        val cached = PaymentCache.snapshot() ?: return
+        if (ride.isCashPayment == cached.isCash) return
+        pending = ride.copy(isCashPayment = cached.isCash)
+    }
+}
+
+/**
+ * Payment method resolved independently of fare/distance parsing.
+ * Read by OCR overlay before Tesseract/OCR fallback paths.
+ */
+object PaymentCache {
+    data class CachedPayment(
+        val isCash: Boolean,
+        val source: String,
+        val detectedAtMs: Long = SystemClock.elapsedRealtime(),
+        val detectionLatencyMs: Long = 0L,
+        val contentHash: Int = 0
+    )
+
+    @Volatile
+    private var cached: CachedPayment? = null
+
+    @Synchronized
+    fun update(
+        isCash: Boolean,
+        source: String,
+        contentHash: Int = 0,
+        detectionLatencyMs: Long = 0L
+    ) {
+        cached = CachedPayment(
+            isCash = isCash,
+            source = source,
+            detectionLatencyMs = detectionLatencyMs,
+            contentHash = contentHash
+        )
+    }
+
+    @Synchronized
+    fun snapshot(): CachedPayment? = cached
+
+    @Synchronized
+    fun isCashOrNull(): Boolean? = cached?.isCash
+
+    @Synchronized
+    fun clear() {
+        cached = null
     }
 }
 
