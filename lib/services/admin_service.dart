@@ -1,5 +1,7 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../core/supabase/supabase_initializer.dart';
+
 class AdminDashboardStats {
   final int totalUsers;
   final int activeUsers;
@@ -18,18 +20,34 @@ class AdminDashboardStats {
   });
 }
 
-
 class AdminService {
-  static final SupabaseClient _client = Supabase.instance.client;
+  static SupabaseClient get _client {
+    if (!SupabaseInitializer.isInitialized) {
+      throw StateError('Account service is not initialized.');
+    }
+    return SupabaseInitializer.client;
+  }
 
   static Future<AdminDashboardStats> getDashboardStats() async {
     final results = await Future.wait<int>([
-      _countUsers(),
-      _countActiveUsers(),
-      _countActiveSubscriptions(),
-      _countPendingPayments(),
-      _countAvailableCodes(),
-      _countActivePlans(),
+      _countTable('profiles'),
+      _countTable('users', filter: (query) => query.eq('is_active', true)),
+      _countTable(
+        'user_entitlements',
+        filter: (query) => query.eq('access_status', 'active'),
+      ),
+      _countTable(
+        'payment_requests',
+        filter: (query) => query.eq('status', 'pending'),
+      ),
+      _countTable(
+        'activation_codes',
+        filter: (query) => query.eq('is_used', false),
+      ),
+      _countTable(
+        'subscription_plans',
+        filter: (query) => query.eq('is_active', true),
+      ),
     ]);
 
     return AdminDashboardStats(
@@ -42,66 +60,28 @@ class AdminService {
     );
   }
 
-  static Future<int> _countUsers() async {
-    final response = await _client
-        .from('users')
-        .select('id');
+  static Future<int> _countTable(
+    String table, {
+    PostgrestFilterBuilder Function(PostgrestFilterBuilder)? filter,
+  }) async {
+    PostgrestFilterBuilder query = _client.from(table).select('id');
+    if (filter != null) {
+      query = filter(query);
+    }
 
-    return response.length;
+    final response = await query.count(CountOption.exact);
+    return response.count;
   }
 
-  static Future<int> _countActiveUsers() async {
-    final response = await _client
-        .from('users')
-        .select('id')
-        .eq('is_active', true);
-
-    return response.length;
-  }
-
-  static Future<int> _countActiveSubscriptions() async {
-    final response = await _client
-        .from('user_entitlements')
-        .select('id')
-        .eq('access_status', 'active');
-
-    return response.length;
-  }
-
-  static Future<int> _countPendingPayments() async {
+  static Future<List<Map<String, dynamic>>> getPaymentRequests() async {
     final response = await _client
         .from('payment_requests')
-        .select('id')
-        .eq('status', 'pending');
+        .select()
+        .order('created_at', ascending: false);
 
-    return response.length;
-  }
-                    // كل طلبات الدفع للأدمن
-static Future<List<Map<String, dynamic>>> getPaymentRequests() async {
-  final response = await _client
-      .from('payment_requests')
-      .select()
-      .order('created_at', ascending: false);
-
-  return List<Map<String, dynamic>>.from(response);
-}
-  static Future<int> _countAvailableCodes() async {
-    final response = await _client
-        .from('activation_codes')
-        .select('id')
-        .eq('is_used', false);
-
-    return response.length;
+    return List<Map<String, dynamic>>.from(response);
   }
 
-  static Future<int> _countActivePlans() async {
-    final response = await _client
-        .from('subscription_plans')
-        .select('id')
-        .eq('is_active', true);
-
-    return response.length;
-  }
   static Future<Map<String, dynamic>> approvePaymentRequest(
     String requestId,
   ) async {

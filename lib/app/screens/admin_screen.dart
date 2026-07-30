@@ -21,19 +21,21 @@ class _AdminScreenState extends State<AdminScreen> {
   @override
   void initState() {
     super.initState();
-    _loadAll();
+    _loadAll(showFullScreenLoader: true);
   }
 
-  Future<void> _loadAll() async {
+  Future<void> _loadAll({bool showFullScreenLoader = false}) async {
     await Future.wait([
-      _loadDashboard(),
+      _loadDashboard(showFullScreenLoader: showFullScreenLoader),
       _loadPaymentRequests(),
     ]);
   }
 
-  Future<void> _loadDashboard() async {
+  Future<void> _loadDashboard({bool showFullScreenLoader = false}) async {
     setState(() {
-      _loading = true;
+      if (showFullScreenLoader || _stats == null) {
+        _loading = true;
+      }
       _error = null;
     });
 
@@ -254,7 +256,7 @@ class _AdminScreenState extends State<AdminScreen> {
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
-            onPressed: _loading ? null : _loadAll,
+            onPressed: (_loading && _stats == null) ? null : () => _loadAll(),
           ),
         ],
       ),
@@ -263,7 +265,7 @@ class _AdminScreenState extends State<AdminScreen> {
   }
 
   Widget _buildBody() {
-    if (_loading) {
+    if (_loading && _stats == null) {
       return const Center(
         child: CircularProgressIndicator(),
       );
@@ -307,8 +309,14 @@ class _AdminScreenState extends State<AdminScreen> {
     return RefreshIndicator(
       onRefresh: _loadAll,
       child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: [
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: LinearProgressIndicator(minHeight: 3),
+            ),
           const Text(
             'Dashboard Overview',
             style: TextStyle(
@@ -429,11 +437,19 @@ class _AdminScreenState extends State<AdminScreen> {
       children: _paymentRequests.map((request) {
         final id = request['id']?.toString() ?? '';
         final status = request['status']?.toString() ?? 'pending';
-        final planCode = request['plan_code']?.toString() ?? '-';
+        final planCode = request['plan_code']?.toString().trim();
+        final paymentReference =
+            request['payment_reference']?.toString().trim();
+        final email = request['email']?.toString().trim();
         final amount = request['amount_egp']?.toString() ?? '-';
         final method = request['payment_method']?.toString() ?? '-';
         final phone = request['sender_phone']?.toString() ?? '-';
         final reference = request['reference_number']?.toString() ?? '-';
+        final displayTitle = (planCode != null && planCode.isNotEmpty)
+            ? planCode
+            : (paymentReference != null && paymentReference.isNotEmpty)
+                ? paymentReference
+                : '-';
         final busy = _busyRequestIds.contains(id);
 
         return Card(
@@ -449,7 +465,7 @@ class _AdminScreenState extends State<AdminScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        planCode,
+                        displayTitle,
                         style: const TextStyle(
                           fontSize: 18,
                           fontWeight: FontWeight.bold,
@@ -460,6 +476,10 @@ class _AdminScreenState extends State<AdminScreen> {
                   ],
                 ),
                 const SizedBox(height: 12),
+                if (email != null && email.isNotEmpty)
+                  Text('Email: $email'),
+                if (paymentReference != null && paymentReference.isNotEmpty)
+                  Text('Payment Ref: $paymentReference'),
                 Text('Amount: $amount EGP'),
                 Text('Payment Method: $method'),
                 Text('Sender Phone: $phone'),
