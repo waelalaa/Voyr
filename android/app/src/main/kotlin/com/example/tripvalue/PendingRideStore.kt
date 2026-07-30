@@ -9,6 +9,7 @@ data class PendingRide(
     val isReservation: Boolean = false,
     val pickupMinutes: Int? = null,
     val tripMinutes: Int? = null,
+    val isCashPayment: Boolean = false,
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     fun toEvent(): Map<String, Any> = mutableMapOf<String, Any>(
@@ -17,7 +18,8 @@ data class PendingRide(
         "trip" to trip,
         "rate" to rate,
         "isGood" to isGood,
-        "isReservation" to isReservation
+        "isReservation" to isReservation,
+        "isCashPayment" to isCashPayment
     ).apply {
         pickupMinutes?.let { put("pickupMinutes", it) }
         tripMinutes?.let { put("tripMinutes", it) }

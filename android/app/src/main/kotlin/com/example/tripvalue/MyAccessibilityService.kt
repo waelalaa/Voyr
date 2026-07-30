@@ -1086,7 +1086,8 @@ class MyAccessibilityService : AccessibilityService() {
             pickup = parsed.pickup,
             trip = parsed.trip,
             rate = rate,
-            isGood = rate >= minimumRate
+            isGood = rate >= minimumRate,
+            isCashPayment = parsePaymentMethodFromScreenText(rawText) ?: false
         )
     }
 
@@ -1125,6 +1126,8 @@ class MyAccessibilityService : AccessibilityService() {
             enableTimeFilter &&
                 tripMinutes != null &&
                 tripMinutes > maxTripMinutes
+        val isCashPayment =
+            Companion.parsePaymentMethodFromScreenText(rawText) ?: false
         val ride = PendingRide(
             fare = fare,
             pickup = pickup,
@@ -1132,7 +1135,8 @@ class MyAccessibilityService : AccessibilityService() {
             rate = rate,
             isGood = rate >= minimumRate && !timeRejected,
             pickupMinutes = minutes.getOrNull(0),
-            tripMinutes = tripMinutes
+            tripMinutes = tripMinutes,
+            isCashPayment = isCashPayment
         )
 
         return ride
@@ -1198,7 +1202,8 @@ class MyAccessibilityService : AccessibilityService() {
             trip = trip,
             rate = rate,
             isGood = rate >= minimumRate,
-            isReservation = true
+            isReservation = true,
+            isCashPayment = parsePaymentMethodFromScreenText(rawText) ?: false
         )
     }
 
@@ -1413,17 +1418,40 @@ class MyAccessibilityService : AccessibilityService() {
             }
         }
 
+        /**
+         * Passive read of payment method from cached Uber screen text.
+         * Returns true for cash, false for card/electronic, null when unknown.
+         */
+        fun parsePaymentMethodFromScreenText(rawText: String): Boolean? {
+            if (rawText.isBlank()) return null
+            val text = rawText.lowercase()
+            val cash =
+                text.contains("cash payment") ||
+                    text.contains("cash pay") ||
+                    text.contains("ca5h payment") ||
+                    text.contains("ca5h pay") ||
+                    text.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0646\u0642\u062f\u064a") ||
+                    text.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
+                    text.contains("\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
+                    text.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f") ||
+                    text.contains("\u062f\u0641\u0639 \u0646\u0642\u062f") ||
+                    text.contains("\u0646\u0642\u062f\u064b\u0627") ||
+                    text.contains("\u0646\u0642\u062f\u0627")
+            if (cash) return true
+            val electronic =
+                text.contains("card payment") ||
+                    text.contains("electronic payment") ||
+                    text.contains("visa") ||
+                    text.contains("\u0641\u064a\u0632\u0627") ||
+                    text.contains("\u0628\u0637\u0627\u0642\u0629") ||
+                    text.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a") ||
+                    text.contains("\u062f\u0641\u0639 \u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a")
+            return if (electronic) false else null
+        }
+
         fun hasCashPaymentOnUberScreen(): Boolean {
             if (!isUberForeground()) return false
-            val text = latestUberScreenText.lowercase()
-            return text.contains("cash payment") ||
-                text.contains("cash pay") ||
-                text.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0646\u0642\u062f\u064a") ||
-                text.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
-                text.contains("\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
-                text.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f") ||
-                text.contains("\u0646\u0642\u062f\u064b\u0627") ||
-                text.contains("\u0646\u0642\u062f\u0627")
+            return parsePaymentMethodFromScreenText(latestUberScreenText) == true
         }
 
         fun onDecisionOverlayShown() {

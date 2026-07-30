@@ -260,10 +260,8 @@ class OcrCaptureService : Service() {
                 service.suppressedFare = Double.NaN
                 service.suppressedPickup = Double.NaN
                 service.suppressedTrip = Double.NaN
-                // The reservation-list event has no payment label. Keep the
-                // badge neutral until the screen OCR/accessibility pass knows
-                // the real method; never flash a Cash/Visa guess.
-                service.paymentDetectionPending = true
+                // Resolve payment from accessibility/OCR before first paint.
+                service.paymentDetectionPending = false
                 Log.d(
                     "TripValueOCR",
                     "RESERVATION_ACCESSIBILITY_FAST_SHOW fare=$fare trip=$trip"
@@ -274,7 +272,10 @@ class OcrCaptureService : Service() {
                         pickup = 0.0,
                         trip = trip,
                         requiresSecondFrame = false,
-                        isReservation = true
+                        isReservation = true,
+                        isCashPayment = MyAccessibilityService.parsePaymentMethodFromScreenText(
+                            MyAccessibilityService.getLatestOfferScreenText()
+                        ) ?: false
                     )
                 )
             }
@@ -641,17 +642,6 @@ class OcrCaptureService : Service() {
                     currentFrameCashPayment =
                         ocrCashPayment || accessibilityCashPayment || lastPaymentCardCash == true
                     val reservationPaymentLayout = looksLikeReservationRequest(fullText)
-                    if (!currentFrameCashPayment &&
-                        lastPaymentCardCash == null &&
-                        (looksLikeRideRequest(fullText) || reservationPaymentLayout)
-                    ) {
-                        detectArabicCashLabelAsync(
-                            bitmap,
-                            fullResult,
-                            paymentGeneration,
-                            reservationPaymentLayout
-                        )
-                    }
                     currentFrameTripMinutes = extractTripMinutes(fullText)
                     Log.d(
                         "TripValueOCR",
@@ -737,7 +727,13 @@ class OcrCaptureService : Service() {
                                 "TripValueOCR",
                                 "RESERVATION_PARSED fare=${reservation.fare} trip=${reservation.trip}"
                             )
-                            showParsedRideAfterCleanCapture(reservation)
+                        showParsedRideAfterCleanCapture(
+                            reservation,
+                            bitmap = bitmap,
+                            fullResult = fullResult,
+                            ocrText = fullText,
+                            reservationLayout = true
+                        )
                         } else {
                             Log.d(
                                 "TripValueOCR",
@@ -761,7 +757,12 @@ class OcrCaptureService : Service() {
                                 "pickup=${englishRide.pickup} trip=${englishRide.trip} " +
                                 "cash=${englishRide.isCashPayment}"
                         )
-                        showParsedRideAfterCleanCapture(englishRide)
+                        showParsedRideAfterCleanCapture(
+                            englishRide,
+                            bitmap = bitmap,
+                            fullResult = fullResult,
+                            ocrText = fullText
+                        )
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
@@ -830,7 +831,12 @@ class OcrCaptureService : Service() {
                             "FAST_ACCESSIBILITY_OFFER fare=${accessibilityRide.fare} " +
                                 "pickup=${accessibilityRide.pickup} trip=${accessibilityRide.trip}"
                         )
-                        showParsedRideAfterCleanCapture(accessibilityRide)
+                        showParsedRideAfterCleanCapture(
+                            accessibilityRide,
+                            bitmap = bitmap,
+                            fullResult = fullResult,
+                            ocrText = fullText
+                        )
                         isProcessing = false
                         bitmap.recycle()
                         return@addOnSuccessListener
@@ -849,7 +855,10 @@ class OcrCaptureService : Service() {
                                     fare = ride.fare,
                                     pickup = ride.pickup,
                                     trip = ride.trip
-                                )
+                                ),
+                                bitmap = bitmap,
+                                fullResult = fullResult,
+                                ocrText = fullText
                             )
                             isProcessing = false
                             bitmap.recycle()
@@ -869,7 +878,8 @@ class OcrCaptureService : Service() {
                             bitmap = bitmap,
                             fullResult = fullResult,
                             parsedTextCard = parsedTextCard,
-                            distances = standardDistances
+                            distances = standardDistances,
+                            ocrText = cleanFullText
                         )
                     ) {
                         isProcessing = false
@@ -918,7 +928,10 @@ class OcrCaptureService : Service() {
                                         trip = distances[1],
                                         requiresSecondFrame = false,
                                         fareTrust = FareTrust.DIGIT
-                                    )
+                                    ),
+                                    bitmap = bitmap,
+                                    fullResult = fullResult,
+                                    ocrText = cleanFullText
                                 )
                             } else if (fare != null) {
                                 Log.d("TripValueOCR", "FAST_ANCHOR_FARE_REJECTED fare=$fare distances=$distances")
@@ -1192,20 +1205,22 @@ class OcrCaptureService : Service() {
             RideSessionState.ANALYZING,
             "compact source=$source fare=${pending.fare}"
         )
-        currentFrameCashPayment = MyAccessibilityService.hasCashPaymentOnUberScreen()
+        val parsedRide = ParsedRide(
+            fare = pending.fare,
+            pickup = pending.pickup,
+            trip = pending.trip,
+            requiresSecondFrame = false,
+            fareTrust = FareTrust.ACCESSIBILITY,
+            isCashPayment = pending.isCashPayment
+        )
+        val resolvedCash = resolvePaymentBeforeShow(parsedRide)
         Log.d(
             "TripValueOCR",
             "COMPACT_PENDING_OFFER source=$source fare=${pending.fare} " +
-                "pickup=${pending.pickup} trip=${pending.trip}"
+                "pickup=${pending.pickup} trip=${pending.trip} cash=$resolvedCash"
         )
         handleParsedRide(
-            ParsedRide(
-                fare = pending.fare,
-                pickup = pending.pickup,
-                trip = pending.trip,
-                requiresSecondFrame = false,
-                fareTrust = FareTrust.ACCESSIBILITY
-            ),
+            parsedRide.copy(isCashPayment = resolvedCash),
             compactForceReplace = replacingOffer
         )
     }
@@ -1218,7 +1233,8 @@ class OcrCaptureService : Service() {
                 pickup = fresh.pickup,
                 trip = fresh.trip,
                 requiresSecondFrame = false,
-                fareTrust = FareTrust.ACCESSIBILITY
+                fareTrust = FareTrust.ACCESSIBILITY,
+                isCashPayment = fresh.isCashPayment
             )
         }
 
@@ -1243,7 +1259,8 @@ class OcrCaptureService : Service() {
                     pickup = pending.pickup,
                     trip = pending.trip,
                     requiresSecondFrame = false,
-                    fareTrust = FareTrust.ACCESSIBILITY
+                    fareTrust = FareTrust.ACCESSIBILITY,
+                    isCashPayment = pending.isCashPayment
                 )
             }
             Log.d(
@@ -1257,7 +1274,11 @@ class OcrCaptureService : Service() {
             pickup = screenParsed.pickup,
             trip = screenParsed.trip,
             requiresSecondFrame = false,
-            fareTrust = FareTrust.ACCESSIBILITY
+            fareTrust = FareTrust.ACCESSIBILITY,
+            isCashPayment =
+                MyAccessibilityService.parsePaymentMethodFromScreenText(
+                    MyAccessibilityService.getLatestOfferScreenText()
+                ) ?: false
         )
     }
 
@@ -1269,7 +1290,8 @@ class OcrCaptureService : Service() {
         bitmap: Bitmap,
         fullResult: Text,
         parsedTextCard: RideCardParser.RideValues?,
-        distances: List<Double>
+        distances: List<Double>,
+        ocrText: String
     ): Boolean {
         val fareRects = listOfNotNull(
             findFareImageRect(fullResult, expandOcrBlock = true),
@@ -1305,7 +1327,10 @@ class OcrCaptureService : Service() {
                     trip = distances[1],
                     requiresSecondFrame = false,
                     fareTrust = FareTrust.DIGIT
-                )
+                ),
+                bitmap = bitmap,
+                fullResult = fullResult,
+                ocrText = ocrText
             )
             return true
         }
@@ -1329,7 +1354,10 @@ class OcrCaptureService : Service() {
                     fare = textFare,
                     pickup = distances[0],
                     trip = distances[1]
-                )
+                ),
+                bitmap = bitmap,
+                fullResult = fullResult,
+                ocrText = ocrText
             )
             return true
         }
@@ -1345,7 +1373,10 @@ class OcrCaptureService : Service() {
                     fare = fullFare,
                     pickup = distances[0],
                     trip = distances[1]
-                )
+                ),
+                bitmap = bitmap,
+                fullResult = fullResult,
+                ocrText = ocrText
             )
             return true
         } else if (fullFare != null) {
@@ -2181,11 +2212,13 @@ class OcrCaptureService : Service() {
                 reservationMissingFrames = 0
             }
 
+            val resolvedCash = resolvePaymentBeforeShow(parsed)
+            val presentationRide = parsed.copy(isCashPayment = resolvedCash)
             Log.d(
                 "TripValueOCR",
                 "SHOW_OVERLAY isGood=$isGood fare=${parsed.fare} pickup=${parsed.pickup} " +
                     "trip=${parsed.trip} rate=$rate minRate=${evaluation.minimumRate} " +
-                    "includePickup=${evaluation.includePickup} cash=${parsed.isCashPayment}"
+                    "includePickup=${evaluation.includePickup} cash=$resolvedCash"
             )
             MyAccessibilityService.peekOfferDetectionLatencyMs()?.let { latencyMs ->
                 Log.d("TripValueOCR", "DETECTION_LATENCY_MS=$latencyMs source=show_overlay")
@@ -2198,13 +2231,14 @@ class OcrCaptureService : Service() {
 
             PendingRideStore.update(
                 PendingRide(
-                    fare = parsed.fare,
-                    pickup = parsed.pickup,
-                    trip = parsed.trip,
+                    fare = presentationRide.fare,
+                    pickup = presentationRide.pickup,
+                    trip = presentationRide.trip,
                     rate = rate,
                     isGood = isGood,
-                    isReservation = parsed.isReservation,
-                    tripMinutes = parsed.tripMinutes
+                    isReservation = presentationRide.isReservation,
+                    tripMinutes = presentationRide.tripMinutes,
+                    isCashPayment = resolvedCash
                 )
             )
             // History must use this immutable presentation snapshot, not a
@@ -2224,15 +2258,15 @@ class OcrCaptureService : Service() {
             // only afterwards.
             showTopOverlay(
                 isGood = isGood,
-                fare = parsed.fare,
-                pickup = parsed.pickup,
-                trip = parsed.trip,
+                fare = presentationRide.fare,
+                pickup = presentationRide.pickup,
+                trip = presentationRide.trip,
                 rate = rate,
                 timeRejected = timeRejected,
-                tripMinutes = parsed.tripMinutes,
+                tripMinutes = presentationRide.tripMinutes,
                 maxTripMinutes = evaluation.maxTripMinutes
-                , isReservation = parsed.isReservation,
-                isCashPayment = parsed.isCashPayment
+                , isReservation = presentationRide.isReservation,
+                isCashPayment = resolvedCash
             )
 
         }
@@ -3528,15 +3562,20 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             text.contains("\u0646\u0642\u062f\u0627")
     }
 
-    private fun detectsArabicCashLabel(bitmap: Bitmap, result: Text): Boolean {
-        val left = (bitmap.width * 0.68f).toInt().coerceIn(0, bitmap.width - 1)
+    private fun detectsArabicCashLabel(
+        bitmap: Bitmap,
+        result: Text,
+        reservationLayout: Boolean = false
+    ): Boolean {
+        val leftRatio = if (reservationLayout) 0.54f else 0.68f
+        val left = (bitmap.width * leftRatio).toInt().coerceIn(0, bitmap.width - 1)
         val right = (bitmap.width * 0.95f).toInt().coerceIn(left + 1, bitmap.width)
         val product = findUberAnchor(result)
         val fallbackTop = (bitmap.height * 0.65f).toInt()
         val top = (product?.let {
-            it.bottom + (bitmap.height * 0.072f).toInt()
+            it.bottom + (bitmap.height * if (reservationLayout) 0.12f else 0.072f).toInt()
         } ?: fallbackTop).coerceIn(0, bitmap.height - 1)
-        val bottom = (top + (bitmap.height * 0.058f).toInt())
+        val bottom = (top + (bitmap.height * if (reservationLayout) 0.07f else 0.058f).toInt())
             .coerceIn(top + 1, bitmap.height)
         Log.d(
             "TripValueOCR",
@@ -3599,8 +3638,57 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 currentFrameCashPayment = true
                 unconfirmedRide = unconfirmedRide?.copy(isCashPayment = true)
             }
-            mainHandler.post { updateOverlayPaymentBadge(cash) }
         }, "TripValuePaymentReader").start()
+    }
+
+    /**
+     * Resolve cash vs card before the first overlay paint. Uses the same
+     * accessibility text as fare parsing, then a one-shot sync payment crop.
+     */
+    private fun resolvePaymentBeforeShow(
+        parsed: ParsedRide,
+        ocrText: String? = null,
+        bitmap: Bitmap? = null,
+        fullResult: Text? = null,
+        reservationLayout: Boolean = parsed.isReservation
+    ): Boolean {
+        if (parsed.isCashPayment) {
+            lastPaymentCardCash = true
+            currentFrameCashPayment = true
+            return true
+        }
+        ocrText?.let { text ->
+            if (detectsCashPayment(text)) {
+                lastPaymentCardCash = true
+                currentFrameCashPayment = true
+                return true
+            }
+        }
+        MyAccessibilityService.parsePaymentMethodFromScreenText(
+            MyAccessibilityService.getLatestOfferScreenText()
+        )?.let { resolved ->
+            lastPaymentCardCash = resolved
+            currentFrameCashPayment = resolved
+            return resolved
+        }
+        when (lastPaymentCardCash) {
+            true -> return true
+            false -> return false
+            null -> Unit
+        }
+        if (bitmap != null && fullResult != null && !bitmap.isRecycled) {
+            val cash = detectsArabicCashLabel(bitmap, fullResult, reservationLayout)
+            lastPaymentCardCash = cash
+            currentFrameCashPayment = cash
+            Log.d(
+                "TripValueOCR",
+                "PAYMENT_SYNC_RESOLVED cash=$cash reservation=$reservationLayout"
+            )
+            return cash
+        }
+        lastPaymentCardCash = false
+        currentFrameCashPayment = false
+        return false
     }
 
     private fun scheduleTesseractIdleRelease() {
@@ -4600,9 +4688,6 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
                 overlayCloseView = closeButton
                 overlayPaymentView = paymentView
                 currentOverlayIsReservation = isReservation
-                if (paymentDetectionPending && !isCashPayment) {
-                    updateOverlayPaymentBadge(null)
-                }
                 overlayMissingCardFrames = 0
                 MyAccessibilityService.onDecisionOverlayShown()
                 sendBroadcast(
@@ -4660,9 +4745,22 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         }
     }
 
-    private fun showParsedRideAfterCleanCapture(ride: ParsedRide) {
+    private fun showParsedRideAfterCleanCapture(
+        ride: ParsedRide,
+        bitmap: Bitmap? = null,
+        fullResult: Text? = null,
+        ocrText: String? = null,
+        reservationLayout: Boolean = ride.isReservation
+    ) {
+        val resolvedCash = resolvePaymentBeforeShow(
+            ride,
+            ocrText = ocrText,
+            bitmap = bitmap,
+            fullResult = fullResult,
+            reservationLayout = reservationLayout
+        )
         pendingOverlayAfterCapture = ride.copy(
-            isCashPayment = currentFrameCashPayment,
+            isCashPayment = resolvedCash,
             tripMinutes = ride.tripMinutes ?: currentFrameTripMinutes
         )
         try {
