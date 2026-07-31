@@ -16,6 +16,7 @@ import com.example.tripvalue.accessibility.AccessibilityNodeReader
 import com.example.tripvalue.accessibility.EventDebouncer
 import com.example.tripvalue.accessibility.UiStabilityGate
 import com.example.tripvalue.detection.AccessibilityParser
+import com.example.tripvalue.device.ProfileManager
 import com.example.tripvalue.performance.AdaptiveParamsApplicator
 import com.example.tripvalue.performance.PerformanceManager
 import kotlin.math.max
@@ -53,6 +54,10 @@ class MyAccessibilityService : AccessibilityService() {
     private var nonClickRefreshQueued = false
     private var lastNonClickRefreshAtMs = 0L
     private var offerCardFirstSeenAtMs = 0L
+    private var cachedWindowText = ""
+    private var cachedWindowTextHash = 0
+    private var cachedWindowTextAtMs = 0L
+    private var cachedWindowTextSessionId = ""
     private val nonClickRefreshRunnable = Runnable {
         nonClickRefreshQueued = false
         lastNonClickRefreshAtMs = android.os.SystemClock.elapsedRealtime()
@@ -60,11 +65,29 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     /** No cached offer yet — parse eagerly instead of waiting for map bursts to settle. */
-    private fun isEagerOfferDetection(): Boolean =
-        !OcrCaptureService.isDecisionOverlayVisible() &&
-            !PendingRideStore.hasFresh() &&
-            pendingDecision == null &&
-            accessibilityOfferRide == null
+    private fun isEagerOfferDetection(): Boolean {
+        val sessionEager =
+            !OcrCaptureService.isDecisionOverlayVisible() &&
+                !PendingRideStore.hasFresh() &&
+                pendingDecision == null &&
+                accessibilityOfferRide == null
+        if (sessionEager) return true
+        return try {
+            PerformanceManager.eagerDetectionEnabled() &&
+                ProfileManager.getProfile()?.isCompactScreen() == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun preferOfferCardStabilityQuiet(): Boolean = offerCardFirstSeenAtMs > 0L
+
+    private fun invalidateWindowTextCache() {
+        cachedWindowText = ""
+        cachedWindowTextHash = 0
+        cachedWindowTextAtMs = 0L
+        cachedWindowTextSessionId = ""
+    }
 
     private fun scheduleNonClickRefresh(preferredDelayMs: Long? = null) {
         if (nonClickRefreshQueued) return
@@ -179,7 +202,10 @@ class MyAccessibilityService : AccessibilityService() {
             // A new ringing card must not wait for the live-map burst to end —
             // that was adding ~4 s before the first parse on compact phones.
             val eager = isEagerOfferDetection()
-            if (!eager && !uiStabilityGate.allowProcessing()) {
+            if (!eager && !uiStabilityGate.allowProcessing(
+                    preferOfferCardQuiet = preferOfferCardStabilityQuiet()
+                )
+            ) {
                 val remaining =
                     uiStabilityGate.blockedUntilMs() - android.os.SystemClock.elapsedRealtime()
                 if (remaining > 0L) {
@@ -269,6 +295,7 @@ class MyAccessibilityService : AccessibilityService() {
 
         // Tree walk + parsing off main thread; overlay fast-hide above stays immediate.
         a11yHandler.post {
+            invalidateWindowTextCache()
             val activeScreenText = readActiveWindowText()
             mainHandler.post {
                 processUberClickDecision(
@@ -474,7 +501,13 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun processNonClickUberScreenBackground() {
-        if (!isEagerOfferDetection() && !uiStabilityGate.allowProcessing()) return
+        if (!isEagerOfferDetection() &&
+            !uiStabilityGate.allowProcessing(
+                preferOfferCardQuiet = preferOfferCardStabilityQuiet()
+            )
+        ) {
+            return
+        }
         val screenText = readActiveWindowText()
         val hash = AccessibilityNodeReader.contentHash(screenText)
         if (!screenDebouncer.shouldProcess(hash)) return
@@ -524,8 +557,10 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
+        ProfileManager.initialize(this)
         PerformanceManager.initialize(applicationContext)
         AdaptiveParamsApplicator.registerAccessibilityConsumers(screenDebouncer, uiStabilityGate)
+        AdaptiveParamsApplicator.registerA11yThread(a11yThread)
     }
 
     override fun onCreate() {
@@ -833,6 +868,7 @@ class MyAccessibilityService : AccessibilityService() {
         val isNewOffer = isNewAccessibilityOffer(ride)
 
         if (isNewOffer) {
+            invalidateWindowTextCache()
             // Wipe previous session caches first, then bind this offer to a
             // brand-new session before writing PendingRide.
             RideSessionManager.startNewSession("accessibility_new_offer")
@@ -878,6 +914,12 @@ class MyAccessibilityService : AccessibilityService() {
                 "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
             )
             OcrCaptureService.requestFastScanBurst()
+            AcceptanceDiagnostics.markA11yOfferDetected(
+                this,
+                fare = ride.fare,
+                pickup = ride.pickup,
+                trip = ride.trip
+            )
             AcceptanceDiagnostics.append(
                 this,
                 "ACCESSIBILITY_OFFER_CACHED",
@@ -964,6 +1006,7 @@ class MyAccessibilityService : AccessibilityService() {
         watchedOfferRide = null
         offerMissingChecks = 0
         offerCardFirstSeenAtMs = 0L
+        invalidateWindowTextCache()
         Log.d(TAG, "Accessibility Reset")
     }
 
@@ -989,8 +1032,32 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun readActiveWindowText(): String {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val sessionId = RideSessionManager.currentSessionId().orEmpty()
+        if (cachedWindowText.isNotEmpty() &&
+            sessionId == cachedWindowTextSessionId &&
+            now - cachedWindowTextAtMs <= WINDOW_TEXT_CACHE_TTL_MS
+        ) {
+            return cachedWindowText
+        }
+
         val root = rootInActiveWindow ?: return ""
-        return AccessibilityNodeReader.readWindowText(root)
+        val text = AccessibilityNodeReader.readWindowText(root)
+        val hash = AccessibilityNodeReader.contentHash(text)
+        if (text == cachedWindowText &&
+            hash == cachedWindowTextHash &&
+            sessionId == cachedWindowTextSessionId &&
+            now - cachedWindowTextAtMs <= WINDOW_TEXT_CACHE_TTL_MS
+        ) {
+            cachedWindowTextAtMs = now
+            return cachedWindowText
+        }
+
+        cachedWindowText = text
+        cachedWindowTextHash = hash
+        cachedWindowTextAtMs = now
+        cachedWindowTextSessionId = sessionId
+        return text
     }
 
     private fun isAcceptedTripScreen(rawText: String): Boolean {
@@ -1389,6 +1456,14 @@ class MyAccessibilityService : AccessibilityService() {
         fun getFreshAccessibilityOffer(): PendingRide? =
             activeInstance?.freshAccessibilityOffer()
 
+        /** True when accessibility cached fare, distances, and payment method. */
+        fun hasCompleteFreshAccessibilityOffer(): Boolean {
+            val service = activeInstance ?: return false
+            val ride = service.freshAccessibilityOffer() ?: return false
+            if (ride.fare <= 0.0 || ride.pickup <= 0.0 || ride.trip <= 0.0) return false
+            return parsePaymentMethodFromScreenText(latestUberScreenText) != null
+        }
+
         /** Milliseconds from first offer-card heuristic to overlay show, if tracked. */
         fun peekOfferDetectionLatencyMs(): Long? {
             val service = activeInstance ?: return null
@@ -1629,6 +1704,7 @@ class MyAccessibilityService : AccessibilityService() {
         private const val TAG = "TripValueAccept"
         private const val UBER_DRIVER_PACKAGE = "com.ubercab.driver"
         private const val ACCESSIBILITY_OFFER_MAX_AGE_MS = 20_000L
+        private const val WINDOW_TEXT_CACHE_TTL_MS = 180L
         private const val RECENTLY_GONE_MAX_AGE_MS = 2_500L
         private val OCR_TEST_IMAGE_PACKAGES = setOf(
             "com.sec.android.gallery3d",

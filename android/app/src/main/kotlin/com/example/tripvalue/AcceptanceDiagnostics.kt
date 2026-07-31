@@ -1,6 +1,7 @@
 package com.example.tripvalue
 
 import android.content.Context
+import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -16,6 +17,44 @@ object AcceptanceDiagnostics {
     private const val MAX_ENTRIES = 500
     private const val NOISY_DEDUP_WINDOW = 50
     private val lock = Any()
+
+    @Volatile
+    private var pipelineOfferFirstSeenAtMs: Long = 0L
+
+    /** Marks the start of an offer pipeline for total-latency reporting. */
+    fun markA11yOfferDetected(
+        context: Context,
+        fare: Double,
+        pickup: Double,
+        trip: Double
+    ) {
+        pipelineOfferFirstSeenAtMs = SystemClock.elapsedRealtime()
+        append(context, "A11Y_OFFER_DETECTED", "fare=$fare pickup=$pickup trip=$trip")
+    }
+
+    fun markOcrStart(context: Context) {
+        append(context, "OCR_START", "")
+    }
+
+    fun markOcrEnd(context: Context, durationMs: Long) {
+        append(context, "OCR_END", "durationMs=$durationMs")
+    }
+
+    fun markOcrSkipped(context: Context, reason: String) {
+        append(context, reason, "")
+    }
+
+    fun markOverlayRender(context: Context) {
+        val pipelineMs = pipelineOfferFirstSeenAtMs.takeIf { it > 0L }?.let { firstSeen ->
+            SystemClock.elapsedRealtime() - firstSeen
+        }
+        append(
+            context,
+            "OVERLAY_RENDER",
+            pipelineMs?.let { "pipelineMs=$it" }.orEmpty()
+        )
+        pipelineMs?.let { append(context, "PIPELINE_TOTAL_MS", "$it") }
+    }
 
     fun append(context: Context, event: String, details: String) {
         val safeDetails = details.replace(Regex("""\s+"""), " ").trim()
@@ -52,6 +91,12 @@ object AcceptanceDiagnostics {
                 entries.takeLast(NOISY_DEDUP_WINDOW).any {
                     it.endsWith("| $event | $safeDetails")
                 }
+            ) {
+                return
+            }
+            if (
+                (event == "OCR_SKIPPED_IN_FLIGHT" || event == "OCR_SKIPPED_A11Y_FRESH") &&
+                entries.takeLast(8).any { it.contains("| $event |") }
             ) {
                 return
             }
@@ -92,6 +137,7 @@ object AcceptanceDiagnostics {
                 .remove(ENTRIES_KEY)
                 .remove(LATEST_PERF_KEY)
                 .apply()
+            pipelineOfferFirstSeenAtMs = 0L
         }
     }
 

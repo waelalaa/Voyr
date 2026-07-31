@@ -20,6 +20,9 @@ class UiStabilityGate(
     @Volatile
     private var quietPeriodMs: Long = quietPeriodMs
 
+    @Volatile
+    private var offerCardQuietPeriodMs: Long? = null
+
     private var burstStartAtMs = 0L
     private var burstCount = 0
     private var unstableUntilMs = 0L
@@ -27,18 +30,23 @@ class UiStabilityGate(
     fun configure(
         burstWindowMs: Long? = null,
         burstThreshold: Int? = null,
-        quietPeriodMs: Long? = null
+        quietPeriodMs: Long? = null,
+        offerCardQuietPeriodMs: Long? = null
     ) {
         burstWindowMs?.let { this.burstWindowMs = it.coerceAtLeast(1L) }
         burstThreshold?.let { this.burstThreshold = it.coerceAtLeast(1) }
         quietPeriodMs?.let { this.quietPeriodMs = it.coerceAtLeast(0L) }
+        offerCardQuietPeriodMs?.let { this.offerCardQuietPeriodMs = it.coerceAtLeast(0L) }
     }
 
     /** Earliest time processing may resume after a burst block. */
     fun blockedUntilMs(): Long = unstableUntilMs
 
     /** @return true when the screen is stable enough to parse. */
-    fun allowProcessing(nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+    fun allowProcessing(
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        preferOfferCardQuiet: Boolean = false
+    ): Boolean {
         if (nowMs < unstableUntilMs) return false
 
         if (nowMs - burstStartAtMs > burstWindowMs) {
@@ -47,7 +55,12 @@ class UiStabilityGate(
         }
         burstCount++
         if (burstCount >= burstThreshold) {
-            unstableUntilMs = nowMs + quietPeriodMs
+            val quiet = if (preferOfferCardQuiet && offerCardQuietPeriodMs != null) {
+                offerCardQuietPeriodMs!!
+            } else {
+                quietPeriodMs
+            }
+            unstableUntilMs = nowMs + quiet
             return false
         }
         return true

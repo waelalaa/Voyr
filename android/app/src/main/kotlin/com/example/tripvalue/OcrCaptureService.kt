@@ -31,6 +31,7 @@ import com.example.tripvalue.detection.AccessibilityParser
 import com.example.tripvalue.detection.DeviceProfile
 import com.example.tripvalue.detection.RideDetectionCoordinator
 import com.example.tripvalue.device.ProfileManager
+import com.example.tripvalue.performance.AdaptiveParamsApplicator
 import com.example.tripvalue.performance.CPUOptimizer
 import com.example.tripvalue.performance.PerformanceManager
 import com.example.tripvalue.performance.RuntimeMonitor
@@ -283,12 +284,13 @@ class OcrCaptureService : Service() {
 
         fun requestFastScanBurst() {
             val service = activeInstance ?: return
+            if (CPUOptimizer.shouldReduceBackgroundWork()) return
             val now = SystemClock.elapsedRealtime()
             // Accessibility can emit dozens of content-change events while
             // Uber builds one reservation screen. One wake-up is enough; the
             // regular capture loop owns subsequent frames.
             if (service.overlayView != null || service.overlayCloseView != null) return
-            if (service.isProcessing || now - service.lastFastScanBurstAtMs < 250L) return
+            if (service.ocrInFlight.get() || now - service.lastFastScanBurstAtMs < 250L) return
             service.lastFastScanBurstAtMs = now
             service.consecutiveNoCardFrames = 0
             service.handler.post { service.captureAndAnalyze() }
@@ -314,7 +316,8 @@ class OcrCaptureService : Service() {
     private val ocrCallbackExecutor = Executor { command -> handler.post(command) }
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var isProcessing = false
+    private val ocrInFlight = AtomicBoolean(false)
+    private var ocrFrameStartedAtMs = 0L
     private var lastOcrStartedAtMs = 0L
     private var lastKey = ""
     private var lastSentAt = 0L
@@ -410,6 +413,7 @@ class OcrCaptureService : Service() {
         RideSessionManager.registerOcrClearHook { resetOcrRideSessionState() }
         handlerThread.start()
         handler = Handler(handlerThread.looper)
+        AdaptiveParamsApplicator.registerOcrThread(handlerThread)
         // Load the generic digit classifier before the first Uber card. The
         // first real offer must not pay the asset decoding/warm-up cost.
         handler.post { ArabicDigitImageReader.preload(this) }
@@ -511,6 +515,11 @@ class OcrCaptureService : Service() {
                 val idleMs = scanIntervals?.idleScanIntervalMs ?: 120L
                 val overlayMs = scanIntervals?.overlayScanIntervalMs ?: 100L
                 val noCardMs = scanIntervals?.noCardScanIntervalMs ?: 220L
+                val effectiveIdleMs = if (CPUOptimizer.shouldLengthenIdleScanInterval()) {
+                    idleMs + 60L
+                } else {
+                    idleMs
+                }
                 handler.postDelayed(
                     this,
                     when {
@@ -528,15 +537,55 @@ class OcrCaptureService : Service() {
                         // enough to catch those short-lived offers without
                         // returning to the old continuous 120 ms scan.
                         consecutiveNoCardFrames >= 4 -> noCardMs
-                        else -> idleMs
+                        else -> effectiveIdleMs
                     }
                 )
             }
         }, 80)
     }
 
+    private fun shouldSkipOcrForFreshAccessibility(): Boolean {
+        if (!PerformanceManager.skipOcrWhenA11yFresh()) return false
+        return MyAccessibilityService.hasCompleteFreshAccessibilityOffer()
+    }
+
+    private fun processFreshAccessibilityOfferWithoutOcr(bitmap: Bitmap) {
+        Log.d("TripValueOCR", "OCR_SKIPPED_A11Y_FRESH")
+        AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_A11Y_FRESH")
+        tryAccessibilityArabicOffer()?.let { accessibilityRide ->
+            Log.d(
+                "TripValueOCR",
+                "FAST_ACCESSIBILITY_OFFER_SKIP_OCR fare=${accessibilityRide.fare} " +
+                    "pickup=${accessibilityRide.pickup} trip=${accessibilityRide.trip}"
+            )
+            showParsedRideAfterCleanCapture(
+                accessibilityRide,
+                bitmap = bitmap,
+                fullResult = null,
+                ocrText = MyAccessibilityService.getLatestOfferScreenText()
+            )
+        } ?: showCompactPendingOfferFromStore("ocr_skipped_a11y_fresh")
+        releaseOcrInFlight()
+        if (!bitmap.isRecycled) bitmap.recycle()
+    }
+
+    private fun releaseOcrInFlight() {
+        if (ocrFrameStartedAtMs > 0L) {
+            AcceptanceDiagnostics.markOcrEnd(
+                this,
+                SystemClock.elapsedRealtime() - ocrFrameStartedAtMs
+            )
+            ocrFrameStartedAtMs = 0L
+        }
+        ocrInFlight.set(false)
+    }
+
     private fun captureAndAnalyze() {
-        if (isProcessing) return
+        if (ocrInFlight.get()) {
+            Log.d("TripValueOCR", "OCR_SKIPPED_IN_FLIGHT")
+            AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_IN_FLIGHT")
+            return
+        }
         if (!MyAccessibilityService.isOcrCaptureForegroundAllowed()) return
 
         val ocrMinGapMs = PerformanceManager.getEffectiveOcrMinIntervalMs()
@@ -557,7 +606,7 @@ class OcrCaptureService : Service() {
             null
         } ?: return
 
-        isProcessing = true
+        ocrInFlight.set(true)
         lastOcrStartedAtMs = SystemClock.elapsedRealtime()
 
         try {
@@ -565,7 +614,7 @@ class OcrCaptureService : Service() {
             image.close()
 
             if (bitmap == null) {
-                isProcessing = false
+                releaseOcrInFlight()
                 return
             }
 
@@ -580,11 +629,17 @@ class OcrCaptureService : Service() {
                 return
             }
 
-            val ocrFrameStartedAt = SystemClock.elapsedRealtime()
+            if (shouldSkipOcrForFreshAccessibility()) {
+                processFreshAccessibilityOfferWithoutOcr(bitmap)
+                return
+            }
+
+            AcceptanceDiagnostics.markOcrStart(this)
+            ocrFrameStartedAtMs = SystemClock.elapsedRealtime()
             recognizer.process(InputImage.fromBitmap(bitmap, 0))
                 .addOnSuccessListener(ocrCallbackExecutor) { fullResult ->
                     RuntimeMonitor.recordOcrFrameDuration(
-                        SystemClock.elapsedRealtime() - ocrFrameStartedAt
+                        SystemClock.elapsedRealtime() - ocrFrameStartedAtMs
                     )
                     val fullText = normalizeText(fullResult.text)
                     val reservationVisible = looksLikeReservationRequest(fullText)
@@ -664,7 +719,7 @@ class OcrCaptureService : Service() {
                         // is already visible. Card-gone dismissal is owned by
                         // processOverlayVisibilityFrame so a stale parse pass
                         // cannot hide a freshly confirmed offer.
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -686,7 +741,7 @@ class OcrCaptureService : Service() {
                                 "TripValueOCR",
                                 "RESERVATION_ALREADY_PRESENTED_FAST_SKIP trip=$reservationTrip"
                             )
-                            isProcessing = false
+                            releaseOcrInFlight()
                             bitmap.recycle()
                             return@addOnSuccessListener
                         }
@@ -748,7 +803,7 @@ class OcrCaptureService : Service() {
                                 "RESERVATION_MISSING_VALUE trip=$reservationTrip"
                             )
                         }
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -771,7 +826,7 @@ class OcrCaptureService : Service() {
                             fullResult = fullResult,
                             ocrText = fullText
                         )
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -813,7 +868,7 @@ class OcrCaptureService : Service() {
                                 Log.d("TripValueOCR", "OFFER_PRESENTATION_GATE_CLEARED_CARD_GONE key=$lastKey")
                                 finishCurrentRideSession("card_gone")
                             }
-                            isProcessing = false
+                            releaseOcrInFlight()
                             bitmap.recycle()
                             return@addOnSuccessListener
                         }
@@ -845,7 +900,7 @@ class OcrCaptureService : Service() {
                             fullResult = fullResult,
                             ocrText = fullText
                         )
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -868,7 +923,7 @@ class OcrCaptureService : Service() {
                                 fullResult = fullResult,
                                 ocrText = fullText
                             )
-                            isProcessing = false
+                            releaseOcrInFlight()
                             bitmap.recycle()
                             return@addOnSuccessListener
                         }
@@ -876,7 +931,7 @@ class OcrCaptureService : Service() {
                     val standardDistances = extractDistances(cleanFullText)
                     if (standardDistances.size < 2) {
                         Log.d("TripValueOCR", "FAST_DISTANCES_MISSING")
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -890,7 +945,7 @@ class OcrCaptureService : Service() {
                             ocrText = cleanFullText
                         )
                     ) {
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -898,7 +953,7 @@ class OcrCaptureService : Service() {
                     var distances = extractDistances(cleanFullText)
                     if (distances.size < 2) {
                         Log.d("TripValueOCR", "FAST_ANCHOR_DISTANCES_MISSING")
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -907,7 +962,7 @@ class OcrCaptureService : Service() {
 
                     if (anchor == null) {
                         Log.d("TripValueOCR", "FAST_ANCHOR_NOT_FOUND")
-                        isProcessing = false
+                        releaseOcrInFlight()
                         bitmap.recycle()
                         return@addOnSuccessListener
                     }
@@ -950,20 +1005,20 @@ class OcrCaptureService : Service() {
                                 )
                             }
 
-                            isProcessing = false
+                            releaseOcrInFlight()
                             fareBitmap.recycle()
                             bitmap.recycle()
                         }
                         .addOnFailureListener(ocrCallbackExecutor) {
                             Log.e("TripValueOCR", "Fast anchor fare OCR failed", it)
-                            isProcessing = false
+                            releaseOcrInFlight()
                             fareBitmap.recycle()
                             bitmap.recycle()
                         }
                 }
                 .addOnFailureListener(ocrCallbackExecutor) {
                     Log.e("TripValueOCR", "Fast full OCR failed", it)
-                    isProcessing = false
+                    releaseOcrInFlight()
                     bitmap.recycle()
                 }
         } catch (e: Exception) {
@@ -973,7 +1028,7 @@ class OcrCaptureService : Service() {
             }
 
             Log.e("TripValueOCR", "Capture failed", e)
-            isProcessing = false
+            releaseOcrInFlight()
         }
     }
 
@@ -1000,7 +1055,7 @@ class OcrCaptureService : Service() {
                     Log.d("TripValueOCR", "COMPACT_OVERLAY_MAX_AGE_DISMISS ageMs=$overlayAgeMs")
                 }
             }
-            isProcessing = false
+            releaseOcrInFlight()
             if (!source.isRecycled) source.recycle()
             return
         }
@@ -1008,7 +1063,7 @@ class OcrCaptureService : Service() {
         // few seconds. Real Accept/X still dismiss through Accessibility.
         if (overlayAgeMs in 0L..4_000L) {
             overlayMissingCardFrames = 0
-            isProcessing = false
+            releaseOcrInFlight()
             if (!source.isRecycled) source.recycle()
             return
         }
@@ -1081,7 +1136,7 @@ class OcrCaptureService : Service() {
                 Log.e("TripValueOCR", "Overlay visibility OCR failed", it)
             }
             .addOnCompleteListener(ocrCallbackExecutor) {
-                isProcessing = false
+                releaseOcrInFlight()
                 if (watchBitmap !== source && !watchBitmap.isRecycled) watchBitmap.recycle()
                 if (!source.isRecycled) source.recycle()
             }
@@ -3603,6 +3658,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
         generation: Long,
         reservationLayout: Boolean
     ) {
+        if (CPUOptimizer.shouldReduceBackgroundWork()) return
         if (!paymentReaderBusy.compareAndSet(false, true)) {
             Log.d("TripValueOCR", "PAYMENT_ASYNC_SKIPPED_READER_BUSY generation=$generation")
             return
@@ -4683,6 +4739,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
 
                 windowManager?.addView(root, params)
                 Log.d("TripValueOCR", "OVERLAY_WINDOW_ADDED generation=$requestedGeneration")
+                AcceptanceDiagnostics.markOverlayRender(this)
                 overlayActionInProgress = false
                 lastOverlayShownAtMs = SystemClock.elapsedRealtime()
                 val activeAutoHideMs = if (isReservation) {

@@ -3,6 +3,7 @@ package com.example.tripvalue.performance
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
+import android.os.Process
 import android.util.Log
 import com.example.tripvalue.device.DeviceProfile
 import com.example.tripvalue.device.ProfileManager
@@ -122,6 +123,42 @@ object PerformanceManager {
         } catch (e: Exception) {
             Log.w(TAG, "getEffectiveOcrMinIntervalMs adaptive fallback", e)
             null
+        }
+    }
+
+    /** Skip ML Kit when accessibility already cached a complete fresh offer. */
+    fun skipOcrWhenA11yFresh(): Boolean {
+        if (!ADAPTIVE_PERFORMANCE_ENABLED) return false
+        return try {
+            getAdaptiveParams()?.skipOcrWhenA11yFresh ?: false
+        } catch (e: Exception) {
+            Log.w(TAG, "skipOcrWhenA11yFresh adaptive fallback", e)
+            false
+        }
+    }
+
+    /** Engine eager-detection flag; session heuristics may also enable eager parsing. */
+    fun eagerDetectionEnabled(): Boolean {
+        if (!ADAPTIVE_PERFORMANCE_ENABLED) return false
+        return try {
+            getAdaptiveParams()?.eagerDetectionEnabled ?: false
+        } catch (e: Exception) {
+            Log.w(TAG, "eagerDetectionEnabled adaptive fallback", e)
+            false
+        }
+    }
+
+    /** Thread priority for OCR and accessibility worker threads. */
+    fun threadPriority(): Int {
+        return try {
+            if (ADAPTIVE_PERFORMANCE_ENABLED) {
+                getAdaptiveParams()?.threadPriority ?: Process.THREAD_PRIORITY_DEFAULT
+            } else {
+                Process.THREAD_PRIORITY_DEFAULT
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "threadPriority adaptive fallback", e)
+            Process.THREAD_PRIORITY_DEFAULT
         }
     }
 
