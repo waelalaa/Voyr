@@ -7,13 +7,32 @@ import android.os.SystemClock
  * (map animations, live updates) until the screen settles.
  */
 class UiStabilityGate(
-    private val burstWindowMs: Long = 350L,
-    private val burstThreshold: Int = 6,
-    private val quietPeriodMs: Long = 120L
+    burstWindowMs: Long = 350L,
+    burstThreshold: Int = 6,
+    quietPeriodMs: Long = 120L
 ) {
+    @Volatile
+    private var burstWindowMs: Long = burstWindowMs
+
+    @Volatile
+    private var burstThreshold: Int = burstThreshold
+
+    @Volatile
+    private var quietPeriodMs: Long = quietPeriodMs
+
     private var burstStartAtMs = 0L
     private var burstCount = 0
     private var unstableUntilMs = 0L
+
+    fun configure(
+        burstWindowMs: Long? = null,
+        burstThreshold: Int? = null,
+        quietPeriodMs: Long? = null
+    ) {
+        burstWindowMs?.let { this.burstWindowMs = it.coerceAtLeast(1L) }
+        burstThreshold?.let { this.burstThreshold = it.coerceAtLeast(1) }
+        quietPeriodMs?.let { this.quietPeriodMs = it.coerceAtLeast(0L) }
+    }
 
     /** Earliest time processing may resume after a burst block. */
     fun blockedUntilMs(): Long = unstableUntilMs

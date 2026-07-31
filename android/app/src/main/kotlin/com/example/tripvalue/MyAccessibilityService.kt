@@ -16,10 +16,8 @@ import com.example.tripvalue.accessibility.AccessibilityNodeReader
 import com.example.tripvalue.accessibility.EventDebouncer
 import com.example.tripvalue.accessibility.UiStabilityGate
 import com.example.tripvalue.detection.AccessibilityParser
-import com.example.tripvalue.device.ProfileManager
+import com.example.tripvalue.performance.AdaptiveParamsApplicator
 import com.example.tripvalue.performance.PerformanceManager
-import com.example.tripvalue.profiling.RidePipelineProfiler
-import android.os.Process
 import kotlin.math.max
 
 class MyAccessibilityService : AccessibilityService() {
@@ -55,86 +53,27 @@ class MyAccessibilityService : AccessibilityService() {
     private var nonClickRefreshQueued = false
     private var lastNonClickRefreshAtMs = 0L
     private var offerCardFirstSeenAtMs = 0L
-    private var stabilityDeferredRetries = 0
-    private var lastPaymentContentHash = 0
-    private var lastParsedContentHash = 0
-    @Volatile
-    private var cachedPayment: Boolean? = null
-    @Volatile
-    private var a11yCompleteOffer = false
     private val nonClickRefreshRunnable = Runnable {
         nonClickRefreshQueued = false
         lastNonClickRefreshAtMs = android.os.SystemClock.elapsedRealtime()
         a11yHandler.post { processNonClickUberScreenBackground() }
     }
-    private var lastUberA11yEventAtMs = 0L
-    private val inactivityWatchdogRunnable = Runnable { checkInactivityTimeout() }
 
     /** No cached offer yet — parse eagerly instead of waiting for map bursts to settle. */
-    private fun isEagerOfferDetection(): Boolean {
-        val adaptive = PerformanceManager.getAdaptiveParams()
-        if (adaptive?.eagerDetectionEnabled == true) {
-            return !OcrCaptureService.isDecisionOverlayVisible()
-        }
-        return !OcrCaptureService.isDecisionOverlayVisible() &&
+    private fun isEagerOfferDetection(): Boolean =
+        !OcrCaptureService.isDecisionOverlayVisible() &&
             !PendingRideStore.hasFresh() &&
             pendingDecision == null &&
             accessibilityOfferRide == null
-    }
-
-    private fun isOfferCardLikelyVisible(screenText: String): Boolean =
-        screenText.isNotBlank() && (
-            hasVisibleOfferCard(screenText) ||
-                isOfferScreen(screenText) ||
-                isReservationScreen(screenText)
-            )
-
-    /**
-     * Bypass stability waits when an offer card is visible or the session is
-     * actively detecting a new card — even if overlay was recently dismissed.
-     */
-    private fun shouldBypassStabilityGate(screenText: String = latestUberScreenText): Boolean {
-        if (isEagerOfferDetection()) {
-            Log.d(TAG, "STABILITY_BYPASS_EAGER reason=eager_detection")
-            return true
-        }
-        if (offerCardFirstSeenAtMs > 0L && RideSessionManager.isActive() &&
-            !OcrCaptureService.isDecisionOverlayVisible()
-        ) {
-            Log.d(TAG, "STABILITY_BYPASS_EAGER reason=offer_session_active")
-            return true
-        }
-        if (isOfferCardLikelyVisible(screenText) && !OcrCaptureService.isDecisionOverlayVisible()) {
-            Log.d(TAG, "STABILITY_BYPASS_EAGER reason=offer_card_visible")
-            return true
-        }
-        return false
-    }
-
-    private fun applyAdaptivePerformanceParams() {
-        val params = PerformanceManager.getAdaptiveParams() ?: return
-        screenDebouncer.setMinIntervalMs(params.debounceMs)
-        uiStabilityGate.configure(
-            quietPeriodMs = params.stabilityGateQuietMs,
-            burstThreshold = params.stabilityBurstThreshold,
-            offerCardQuietPeriodMs = params.stabilityOfferCardQuietMs
-        )
-        Process.setThreadPriority(a11yThread.threadId, params.threadPriority)
-    }
 
     private fun scheduleNonClickRefresh(preferredDelayMs: Long? = null) {
-        val elapsed = android.os.SystemClock.elapsedRealtime() - lastNonClickRefreshAtMs
-        val stabilityRemaining =
-            (uiStabilityGate.blockedUntilMs() - android.os.SystemClock.elapsedRealtime())
-                .coerceAtLeast(0L)
-        val delayMs = preferredDelayMs ?: when {
-            shouldBypassStabilityGate() -> 0L
-            stabilityRemaining > 0L -> stabilityRemaining.coerceAtMost(200L)
-            else -> (80L - elapsed).coerceAtLeast(0L)
-        }
-        // Coalesce bursts: one parse runnable per stability window.
+        if (nonClickRefreshQueued) return
         nonClickRefreshQueued = true
-        mainHandler.removeCallbacks(nonClickRefreshRunnable)
+        val elapsed = android.os.SystemClock.elapsedRealtime() - lastNonClickRefreshAtMs
+        val delayMs = preferredDelayMs ?: when {
+            isEagerOfferDetection() -> 0L
+            else -> (60L - elapsed).coerceAtLeast(0L)
+        }
         mainHandler.postDelayed(nonClickRefreshRunnable, delayMs)
     }
     private val overlayShownReceiver = object : BroadcastReceiver() {
@@ -225,53 +164,28 @@ class MyAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
-        RidePipelineProfiler.onAccessibilityEventReceived()
         // Adding our TYPE_APPLICATION_OVERLAY window emits accessibility events
         // from TripValue itself. Those events are not evidence that the Uber
         // request card disappeared; dismissing here made a freshly shown banner
         // remove itself almost immediately. Only Uber events may drive the
         // accept/reject state machine. Card disappearance is confirmed by OCR.
         if (event.packageName?.toString() != UBER_DRIVER_PACKAGE) return
-        markUberA11yActivity()
         // Heal the in-process shortcut after package updates/service reconnects.
         activeInstance = this
 
         if (event.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            // OCR owns card-gone confirmation while the overlay is up and
-            // accessibility already parsed a complete offer for this card.
-            if (a11yCompleteOffer && OcrCaptureService.isDecisionOverlayVisible()) {
-                return
-            }
             // Uber can emit hundreds of content-change events for one live map
             // frame. Parse off the main looper and skip duplicate/rapid bursts.
             // A new ringing card must not wait for the live-map burst to end —
             // that was adding ~4 s before the first parse on compact phones.
-            if (!shouldBypassStabilityGate()) {
-                val offerLikely = isOfferCardLikelyVisible(latestUberScreenText)
-                if (!uiStabilityGate.allowProcessing(offerCardLikely = offerLikely)) {
-                    RidePipelineProfiler.incrementStabilityGateEventNoise()
-                    val remaining =
-                        uiStabilityGate.blockedUntilMs() - android.os.SystemClock.elapsedRealtime()
-                    if (remaining > 0L) {
-                        if (stabilityDeferredRetries >= MAX_STABILITY_DEFERRED_RETRIES) {
-                            Log.d(TAG, "STABILITY_DEFER_CAP retries=$stabilityDeferredRetries forcing parse")
-                            stabilityDeferredRetries = 0
-                            scheduleNonClickRefresh(0L)
-                        } else {
-                            stabilityDeferredRetries++
-                            val deferCap = if (offerLikely) 50L else 200L
-                            if (offerLikely) {
-                                Log.d(
-                                    TAG,
-                                    "STABILITY_DEFERRED_SHORT remaining=${remaining.coerceAtMost(deferCap)} " +
-                                        "retries=$stabilityDeferredRetries"
-                                )
-                            }
-                            scheduleNonClickRefresh(remaining.coerceAtMost(deferCap))
-                        }
-                    }
-                    return
+            val eager = isEagerOfferDetection()
+            if (!eager && !uiStabilityGate.allowProcessing()) {
+                val remaining =
+                    uiStabilityGate.blockedUntilMs() - android.os.SystemClock.elapsedRealtime()
+                if (remaining > 0L) {
+                    scheduleNonClickRefresh(remaining.coerceAtMost(200L))
                 }
+                return
             }
             scheduleNonClickRefresh()
             return
@@ -355,16 +269,14 @@ class MyAccessibilityService : AccessibilityService() {
 
         // Tree walk + parsing off main thread; overlay fast-hide above stays immediate.
         a11yHandler.post {
-            RidePipelineProfiler.measure(RidePipelineProfiler.Stage.ACCESSIBILITY_EVENT) {
-                val activeScreenText = readActiveWindowText()
-                mainHandler.post {
-                    processUberClickDecision(
-                        clickSnapshot = clickSnapshot,
-                        activeScreenText = activeScreenText,
-                        presentedRideAtClick = presentedRideAtClick,
-                        overlayWasVisible = overlayWasVisible
-                    )
-                }
+            val activeScreenText = readActiveWindowText()
+            mainHandler.post {
+                processUberClickDecision(
+                    clickSnapshot = clickSnapshot,
+                    activeScreenText = activeScreenText,
+                    presentedRideAtClick = presentedRideAtClick,
+                    overlayWasVisible = overlayWasVisible
+                )
             }
         }
     }
@@ -380,7 +292,6 @@ class MyAccessibilityService : AccessibilityService() {
         val bounds = clickSnapshot.bounds
 
         latestUberScreenText = activeScreenText
-        scanPaymentFromScreenText(activeScreenText)
         cacheAccessibilityOffer(activeScreenText)
         confirmPendingDecisionFromCurrentScreen("accessibility_event", activeScreenText)
         val accessibilityRide = freshAccessibilityOffer()
@@ -563,55 +474,11 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun processNonClickUberScreenBackground() {
-        RidePipelineProfiler.measure(RidePipelineProfiler.Stage.ACCESSIBILITY_EVENT) {
-            val cachedText = latestUberScreenText
-            val cachedHash = AccessibilityNodeReader.contentHash(cachedText)
-            val offerLikelyCached = isOfferCardLikelyVisible(cachedText)
-            // Skip the expensive tree walk when flattened text is unchanged and
-            // we already have a complete offer OR the screen no longer looks like
-            // an offer card (map/home between rides).
-            if (cachedHash != 0 && cachedHash == lastParsedContentHash) {
-                if (a11yCompleteOffer && accessibilityOfferRide != null) {
-                    Log.d(
-                        TAG,
-                        "A11Y_COALESCED_SKIP reason=complete_offer_unchanged hash=$cachedHash"
-                    )
-                    RidePipelineProfiler.incrementDebouncerSkips()
-                    return
-                }
-                if (!offerLikelyCached && !OcrCaptureService.isDecisionOverlayVisible()) {
-                    Log.d(
-                        TAG,
-                        "A11Y_COALESCED_SKIP reason=no_card_unchanged hash=$cachedHash"
-                    )
-                    RidePipelineProfiler.incrementDebouncerSkips()
-                    return
-                }
-            }
-
-            val offerLikely = offerLikelyCached
-            if (!shouldBypassStabilityGate(latestUberScreenText) &&
-                !uiStabilityGate.allowProcessing(offerCardLikely = offerLikely)
-            ) {
-                RidePipelineProfiler.incrementStabilityGateSkips()
-                return
-            }
-
-            val screenText = readActiveWindowText()
-            val hash = AccessibilityNodeReader.contentHash(screenText)
-            if (!screenDebouncer.shouldProcess(hash)) {
-                Log.d(TAG, "A11Y_COALESCED_SKIP reason=duplicate_hash hash=$hash")
-                return
-            }
-            lastParsedContentHash = hash
-
-            val paymentHash = hash
-            if (paymentHash != lastPaymentContentHash && screenText.isNotBlank()) {
-                mainHandler.post { scanPaymentFromScreenText(screenText) }
-            }
-            stabilityDeferredRetries = 0
-            mainHandler.post { applyNonClickScreenUpdate(screenText) }
-        }
+        if (!isEagerOfferDetection() && !uiStabilityGate.allowProcessing()) return
+        val screenText = readActiveWindowText()
+        val hash = AccessibilityNodeReader.contentHash(screenText)
+        if (!screenDebouncer.shouldProcess(hash)) return
+        mainHandler.post { applyNonClickScreenUpdate(screenText) }
     }
 
     private fun applyNonClickScreenUpdate(screenText: String) {
@@ -619,27 +486,13 @@ class MyAccessibilityService : AccessibilityService() {
         val cardLikelyVisible = hasVisibleOfferCard(screenText) ||
             isOfferScreen(screenText) ||
             isReservationScreen(screenText)
-
-        // Parse accessibility first so OCR can be skipped when the offer is
-        // already complete from the tree walk.
-        cacheAccessibilityOffer(screenText)
-
         if (cardLikelyVisible) {
             if (offerCardFirstSeenAtMs == 0L) {
                 offerCardFirstSeenAtMs = android.os.SystemClock.elapsedRealtime()
                 Log.d(TAG, "OFFER_CARD_FIRST_SEEN")
-                RidePipelineProfiler.markOfferFirstSeen(offerCardFirstSeenAtMs)
-                RidePipelineProfiler.beginRideSession("first_seen_${offerCardFirstSeenAtMs}")
-                if (a11yCompleteOffer) {
-                    OcrCaptureService.showAccessibilityOfferIfComplete("first_seen")
-                } else {
-                    OcrCaptureService.requestImmediateCaptureOnOfferFirstSeen()
-                }
             }
         } else if (!OcrCaptureService.isDecisionOverlayVisible()) {
             offerCardFirstSeenAtMs = 0L
-            stabilityDeferredRetries = 0
-            a11yCompleteOffer = false
         }
         // Capture the underlying Uber state only while no offer is visible.
         // Uber keeps stale/hidden trip controls in the accessibility tree of
@@ -652,6 +505,7 @@ class MyAccessibilityService : AccessibilityService() {
         if (!visibleOffer) {
             stableScreenWasAcceptedTrip = isAcceptedTripScreen(screenText)
         }
+        cacheAccessibilityOffer(screenText)
         confirmPendingDecisionFromCurrentScreen("accessibility_event", screenText)
         confirmRecentAccessibilityOffer(screenText)
         if (
@@ -665,103 +519,20 @@ class MyAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Scan payment keywords from flattened screen text as soon as content
-     * changes — independent of fare/distance parsing and fare debounce.
-     */
-    private fun scanPaymentFromScreenText(screenText: String, force: Boolean = false) {
-        if (screenText.isBlank()) return
-        val paymentHash = AccessibilityNodeReader.contentHash(screenText)
-        if (!force && paymentHash == lastPaymentContentHash) return
-        lastPaymentContentHash = paymentHash
-        val offerContext = isOfferCardLikelyVisible(screenText) ||
-            offerCardFirstSeenAtMs > 0L ||
-            RideSessionManager.isActive()
-        if (!offerContext) return
-
-        Log.d(TAG, "PAYMENT_SCAN_STARTED hash=${AccessibilityNodeReader.contentHash(screenText)}")
-        AcceptanceDiagnostics.append(
-            this,
-            "PAYMENT_SCAN_STARTED",
-            "offerFirstSeen=$offerCardFirstSeenAtMs"
-        )
-
-        val resolved = parsePaymentMethodFromScreenText(screenText)
-        val detectionMs = paymentDetectionLatencyMs()
-        if (resolved != null) {
-            rememberCachedPayment(resolved, "Accessibility", screenText, detectionMs)
-            val event = if (resolved) "PAYMENT_FOUND_CASH" else "PAYMENT_FOUND_CARD"
-            Log.d(
-                TAG,
-                "$event PAYMENT_SOURCE=Accessibility PAYMENT_DETECTION_TIME=${detectionMs}ms"
-            )
-            AcceptanceDiagnostics.append(
-                this,
-                event,
-                "source=Accessibility detectionMs=$detectionMs"
-            )
-            PendingRideStore.applyCachedPaymentIfFresh()
-            freshAccessibilityOffer()?.let { offer ->
-                updateA11yCompleteOfferFlag(offer, screenText)
-                if (a11yCompleteOffer) {
-                    OcrCaptureService.showAccessibilityOfferIfComplete("payment_resolved")
-                }
-            }
-        } else {
-            Log.d(
-                TAG,
-                "PAYMENT_NOT_FOUND PAYMENT_DETECTION_TIME=${detectionMs}ms"
-            )
-            AcceptanceDiagnostics.append(
-                this,
-                "PAYMENT_NOT_FOUND",
-                "source=Accessibility detectionMs=$detectionMs"
-            )
-        }
-    }
-
-    private fun paymentDetectionLatencyMs(): Long {
-        val anchor = offerCardFirstSeenAtMs
-        return if (anchor > 0L) {
-            android.os.SystemClock.elapsedRealtime() - anchor
-        } else {
-            0L
-        }
-    }
-
-    private fun rememberCachedPayment(
-        isCash: Boolean,
-        source: String,
-        screenText: String,
-        detectionLatencyMs: Long
-    ) {
-        cachedPayment = isCash
-        PaymentCache.update(
-            isCash = isCash,
-            source = source,
-            contentHash = AccessibilityNodeReader.contentHash(screenText),
-            detectionLatencyMs = detectionLatencyMs
-        )
-    }
-
     override fun onInterrupt() = Unit
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeInstance = this
-        applyAdaptivePerformanceParams()
+        PerformanceManager.initialize(applicationContext)
+        AdaptiveParamsApplicator.registerAccessibilityConsumers(screenDebouncer, uiStabilityGate)
     }
 
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
-        ProfileManager.initialize(this)
-        PerformanceManager.initialize(this)
-        applyAdaptivePerformanceParams()
         RideSessionManager.registerAccessibilityClearHook {
-            resetAccessibilityOfferCachesForSession(
-                preserveRecentlyGone = RideSessionManager.currentResetOptions().preserveRecentlyGone
-            )
+            resetAccessibilityOfferCachesForSession()
         }
         val filter = IntentFilter(ACTION_DECISION_OVERLAY_SHOWN)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -781,6 +552,7 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        AdaptiveParamsApplicator.unregisterAccessibilityConsumers()
         RideSessionManager.registerAccessibilityClearHook(null)
         if (activeInstance === this) activeInstance = null
         pendingDecision = null
@@ -789,7 +561,6 @@ class MyAccessibilityService : AccessibilityService() {
         mainHandler.removeCallbacks(offerCardWatch)
         mainHandler.removeCallbacks(offerVisibilityCheck)
         mainHandler.removeCallbacks(nonClickRefreshRunnable)
-        a11yHandler.removeCallbacks(inactivityWatchdogRunnable)
         mainHandler.removeCallbacksAndMessages(null)
         a11yHandler.removeCallbacksAndMessages(null)
         a11yThread.quitSafely()
@@ -1057,16 +828,11 @@ class MyAccessibilityService : AccessibilityService() {
     }
 
     private fun cacheAccessibilityOffer(rawText: String): PendingRide? {
-        RidePipelineProfiler.recordRideDetectionToParseStart()
-        val ride = RidePipelineProfiler.measure(RidePipelineProfiler.Stage.RIDE_PARSING) {
-            parseAccessibilityOffer(rawText)
-        } ?: return null
+        val ride = parseAccessibilityOffer(rawText) ?: return null
         val key = "${ride.fare}-${ride.pickup}-${ride.trip}"
         val isNewOffer = isNewAccessibilityOffer(ride)
-        val storedRide = rideWithCachedPayment(ride)
 
         if (isNewOffer) {
-            RidePipelineProfiler.updateSessionKey(key)
             // Wipe previous session caches first, then bind this offer to a
             // brand-new session before writing PendingRide.
             RideSessionManager.startNewSession("accessibility_new_offer")
@@ -1092,18 +858,18 @@ class MyAccessibilityService : AccessibilityService() {
             // A genuinely new card replaces any visible overlay. Refresh the
             // hand-off cache before OCR wakes so compact phones never show
             // stale pending values from the previous request.
-            PendingRideStore.update(storedRide)
-            accessibilityOfferRide = storedRide
+            PendingRideStore.update(ride)
+            accessibilityOfferRide = ride
             accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
             accessibilityOfferKey = key
             RideSessionManager.updateState(
                 RideSessionState.DETECTED,
-                "fare=${storedRide.fare} pickup=${storedRide.pickup} trip=${storedRide.trip}"
+                "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
             )
             if (offerCardFirstSeenAtMs > 0L) {
                 val detectionLatencyMs =
                     android.os.SystemClock.elapsedRealtime() - offerCardFirstSeenAtMs
-                Log.d(TAG, "DETECTION_LATENCY_MS=$detectionLatencyMs fare=${storedRide.fare}")
+                Log.d(TAG, "DETECTION_LATENCY_MS=$detectionLatencyMs fare=${ride.fare}")
             }
             OcrCaptureService.onNewAccessibilityOffer()
             AcceptanceDiagnostics.append(
@@ -1111,9 +877,7 @@ class MyAccessibilityService : AccessibilityService() {
                 "NEW_OFFER_REPLACED_PENDING",
                 "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
             )
-            if (!a11yCompleteOffer) {
-                OcrCaptureService.requestFastScanBurst()
-            }
+            OcrCaptureService.requestFastScanBurst()
             AcceptanceDiagnostics.append(
                 this,
                 "ACCESSIBILITY_OFFER_CACHED",
@@ -1126,34 +890,12 @@ class MyAccessibilityService : AccessibilityService() {
             // Same card refresh: keep the displayed snapshot while the overlay
             // is visible so History persists the exact values shown.
             if (!OcrCaptureService.isDecisionOverlayVisible()) {
-                PendingRideStore.update(storedRide)
+                PendingRideStore.update(ride)
             }
-            accessibilityOfferRide = storedRide
+            accessibilityOfferRide = ride
             accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
         }
-        mergeCachedPaymentIntoStores(storedRide)
-        scanPaymentFromScreenText(rawText, force = true)
-        updateA11yCompleteOfferFlag(storedRide, rawText)
-        if (a11yCompleteOffer) {
-            Log.d(TAG, "A11Y_PARSE_COMPLETE_SKIP_OCR fare=${storedRide.fare}")
-            OcrCaptureService.showAccessibilityOfferIfComplete("a11y_complete")
-        }
-        return storedRide
-    }
-
-    /** Re-apply early payment cache after fare parse updates PendingRideStore. */
-    private fun mergeCachedPaymentIntoStores(ride: PendingRide) {
-        val merged = rideWithCachedPayment(ride)
-        if (merged.isCashPayment != ride.isCashPayment) {
-            PendingRideStore.update(merged)
-            accessibilityOfferRide = merged
-        }
-        PendingRideStore.applyCachedPaymentIfFresh()
-    }
-
-    private fun rideWithCachedPayment(ride: PendingRide): PendingRide {
-        val cached = cachedPayment ?: PaymentCache.isCashOrNull() ?: return ride
-        return if (ride.isCashPayment == cached) ride else ride.copy(isCashPayment = cached)
+        return ride
     }
 
     private fun freshAccessibilityOffer(): PendingRide? {
@@ -1205,98 +947,24 @@ class MyAccessibilityService : AccessibilityService() {
         accessibilityOfferKey = ""
         accessibilityOfferWasOverActiveTrip = false
         offerCardFirstSeenAtMs = 0L
-        stabilityDeferredRetries = 0
-        a11yCompleteOffer = false
-        lastParsedContentHash = 0
         if (discardPendingRide) PendingRideStore.discard("accessibility_cleared")
     }
 
     /**
-     * Session-finish hook: wipe all offer-specific caches that would poison Ride #2.
+     * Session-finish hook: wipe offer-specific caches that would poison Ride #2.
+     * Keeps [recentlyGoneRide] / pendingDecision for Accept confirmation.
+     * Does not clear [latestUberScreenText] — callers finishing a session wipe
+     * that separately so startNewSession mid-event does not drop fresh text.
      */
-    private fun resetAccessibilityOfferCachesForSession(
-        preserveRecentlyGone: Boolean = false
-    ) {
-        cancelPendingDecisionCallbacks()
-        decisionToken += 1
-        pendingDecision = null
+    private fun resetAccessibilityOfferCachesForSession() {
         accessibilityOfferRide = null
         accessibilityOfferObservedAt = 0L
         accessibilityOfferKey = ""
         accessibilityOfferWasOverActiveTrip = false
         watchedOfferRide = null
         offerMissingChecks = 0
-        offerWatchStartedAt = 0L
         offerCardFirstSeenAtMs = 0L
-        stabilityDeferredRetries = 0
-        lastPaymentContentHash = 0
-        lastParsedContentHash = 0
-        cachedPayment = null
-        a11yCompleteOffer = false
-        lastSentKey = ""
-        lastSentAt = 0L
-        if (!preserveRecentlyGone) {
-            recentlyGoneRide = null
-            recentlyGoneAtMs = 0L
-        }
-        PaymentCache.clear()
-        screenDebouncer.reset()
-        uiStabilityGate.reset()
-        mainHandler.removeCallbacks(nonClickRefreshRunnable)
-        mainHandler.removeCallbacks(offerCardWatch)
-        mainHandler.removeCallbacks(offerVisibilityCheck)
-        nonClickRefreshQueued = false
-        Log.d(TAG, "FULL_RESET reason=session_finished preserveRecentlyGone=$preserveRecentlyGone")
         Log.d(TAG, "Accessibility Reset")
-    }
-
-    private fun markUberA11yActivity() {
-        lastUberA11yEventAtMs = android.os.SystemClock.elapsedRealtime()
-        a11yHandler.removeCallbacks(inactivityWatchdogRunnable)
-        a11yHandler.postDelayed(inactivityWatchdogRunnable, INACTIVITY_RESET_MS)
-    }
-
-    private fun checkInactivityTimeout() {
-        val idleMs = android.os.SystemClock.elapsedRealtime() - lastUberA11yEventAtMs
-        if (idleMs < INACTIVITY_RESET_MS) {
-            a11yHandler.postDelayed(
-                inactivityWatchdogRunnable,
-                INACTIVITY_RESET_MS - idleMs
-            )
-            return
-        }
-        val needsReset =
-            RideSessionManager.isActive() ||
-                pendingDecision != null ||
-                accessibilityOfferRide != null ||
-                PendingRideStore.hasFresh() ||
-                OcrCaptureService.isDecisionOverlayVisible()
-        if (!needsReset) return
-        Log.d(TAG, "FULL_RESET reason=inactivity_timeout idleMs=$idleMs")
-        OcrCaptureService.dismissDecisionOverlay()
-        RideSessionManager.performFullReset(
-            reason = "inactivity_timeout",
-            options = RideSessionManager.ResetOptions(
-                clearAccepted = true,
-                clearOfferScreenText = true,
-                preserveRecentlyGone = false,
-            )
-        )
-    }
-
-    private fun updateA11yCompleteOfferFlag(ride: PendingRide?, screenText: String) {
-        if (ride == null) {
-            a11yCompleteOffer = false
-            return
-        }
-        val hasPayment =
-            cachedPayment != null ||
-                PaymentCache.isCashOrNull() != null ||
-                parsePaymentMethodFromScreenText(screenText) != null ||
-                AccessibilityNodeReader.hasCompleteOfferSignals(screenText)
-        val hasDistances = ride.isReservation ||
-            (ride.pickup in 0.1..50.0 && ride.trip in 0.1..500.0)
-        a11yCompleteOffer = ride.fare in 10.0..7_000.0 && hasDistances && hasPayment
     }
 
     private fun rememberRecentlyGoneRide(ride: PendingRide) {
@@ -1721,18 +1389,6 @@ class MyAccessibilityService : AccessibilityService() {
         fun getFreshAccessibilityOffer(): PendingRide? =
             activeInstance?.freshAccessibilityOffer()
 
-        /** True when accessibility already parsed fare, distances, and payment. */
-        fun shouldSkipOcrForCompleteA11yOffer(): Boolean =
-            activeInstance?.a11yCompleteOffer == true &&
-                activeInstance?.freshAccessibilityOffer() != null
-
-        /** Early-detected payment from accessibility scan, if available. */
-        fun getCachedPayment(): Boolean? =
-            activeInstance?.cachedPayment ?: PaymentCache.isCashOrNull()
-
-        /** Source label for cached payment: Accessibility / OCR / Tesseract. */
-        fun getCachedPaymentSource(): String? = PaymentCache.snapshot()?.source
-
         /** Milliseconds from first offer-card heuristic to overlay show, if tracked. */
         fun peekOfferDetectionLatencyMs(): Long? {
             val service = activeInstance ?: return null
@@ -1749,7 +1405,7 @@ class MyAccessibilityService : AccessibilityService() {
                     // Prefer the session manager so OCR gates + a11y caches
                     // and PresentedRideStore are wiped together.
                     if (RideSessionManager.isActive()) {
-                        RideSessionManager.performFullReset(reason)
+                        RideSessionManager.finishSession(reason)
                     } else {
                         service.clearAccessibilityOffer(discardPendingRide = true)
                         PresentedRideStore.discard()
@@ -1762,7 +1418,7 @@ class MyAccessibilityService : AccessibilityService() {
                 PresentedRideStore.discard()
                 latestUberScreenText = ""
                 if (RideSessionManager.isActive()) {
-                    RideSessionManager.performFullReset(reason)
+                    RideSessionManager.finishSession(reason)
                 }
             }
         }
@@ -1773,21 +1429,12 @@ class MyAccessibilityService : AccessibilityService() {
          */
         fun parsePaymentMethodFromScreenText(rawText: String): Boolean? {
             if (rawText.isBlank()) return null
-            val service = activeInstance
-            val normalized = service?.normalizeForMatch(rawText) ?: rawText.lowercase()
             val text = rawText.lowercase()
             val cash =
                 text.contains("cash payment") ||
                     text.contains("cash pay") ||
                     text.contains("ca5h payment") ||
                     text.contains("ca5h pay") ||
-                    normalized.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0646\u0642\u062f\u064a") ||
-                    normalized.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
-                    normalized.contains("\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
-                    normalized.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f") ||
-                    normalized.contains("\u062f\u0641\u0639 \u0646\u0642\u062f") ||
-                    normalized.contains("\u0646\u0642\u062f\u064b\u0627") ||
-                    normalized.contains("\u0646\u0642\u062f\u0627") ||
                     text.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0646\u0642\u062f\u064a") ||
                     text.contains("\u0627\u0644\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
                     text.contains("\u062f\u0641\u0639 \u0646\u0642\u062f\u064a") ||
@@ -1800,10 +1447,6 @@ class MyAccessibilityService : AccessibilityService() {
                 text.contains("card payment") ||
                     text.contains("electronic payment") ||
                     text.contains("visa") ||
-                    normalized.contains("\u0641\u064a\u0632\u0627") ||
-                    normalized.contains("\u0628\u0637\u0627\u0642\u0629") ||
-                    normalized.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a") ||
-                    normalized.contains("\u062f\u0641\u0639 \u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a") ||
                     text.contains("\u0641\u064a\u0632\u0627") ||
                     text.contains("\u0628\u0637\u0627\u0642\u0629") ||
                     text.contains("\u0627\u0644\u062f\u0641\u0639 \u0627\u0644\u0625\u0644\u0643\u062a\u0631\u0648\u0646\u064a") ||
@@ -1987,8 +1630,6 @@ class MyAccessibilityService : AccessibilityService() {
         private const val UBER_DRIVER_PACKAGE = "com.ubercab.driver"
         private const val ACCESSIBILITY_OFFER_MAX_AGE_MS = 20_000L
         private const val RECENTLY_GONE_MAX_AGE_MS = 2_500L
-        private const val MAX_STABILITY_DEFERRED_RETRIES = 6
-        private const val INACTIVITY_RESET_MS = 5_000L
         private val OCR_TEST_IMAGE_PACKAGES = setOf(
             "com.sec.android.gallery3d",
             "com.google.android.apps.photos"

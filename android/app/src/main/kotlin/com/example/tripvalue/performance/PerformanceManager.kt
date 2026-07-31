@@ -4,6 +4,7 @@ import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
 import android.util.Log
+import com.example.tripvalue.device.DeviceProfile
 import com.example.tripvalue.device.ProfileManager
 import com.example.tripvalue.device.ScreenMetrics
 
@@ -13,6 +14,19 @@ import com.example.tripvalue.device.ScreenMetrics
  */
 object PerformanceManager {
     private const val TAG = "TripValuePerfManager"
+
+    /**
+     * Master switch for adaptive runtime params. When false, consumers use
+     * [PerformanceOptimizer] scan intervals and hardcoded a11y defaults only.
+     * Default true — engine falls back to Optimizer on any init/refresh failure.
+     */
+    const val ADAPTIVE_PERFORMANCE_ENABLED = true
+
+    data class ScanIntervals(
+        val idleScanIntervalMs: Long,
+        val overlayScanIntervalMs: Long,
+        val noCardScanIntervalMs: Long
+    )
 
     @Volatile
     private var initialized = false
@@ -30,7 +44,7 @@ object PerformanceManager {
             profile = loadOrAnalyze(appContext)
             profile?.let {
                 PerformanceOptimizer.apply(it)
-                refreshAdaptiveParams(appContext)
+                initAdaptiveEngine(appContext, it)
             }
             registerConfigWatcher(appContext)
             initialized = true
@@ -50,19 +64,101 @@ object PerformanceManager {
     fun getOptimizerSettings(): PerformanceOptimizer.Settings? =
         profile?.let { PerformanceOptimizer.getSettings() }
 
+    fun isAdaptivePerformanceEnabled(): Boolean = ADAPTIVE_PERFORMANCE_ENABLED
+
     fun getAdaptiveParams(): AdaptivePerformanceEngine.Params? =
-        AdaptivePerformanceEngine.current()
+        if (ADAPTIVE_PERFORMANCE_ENABLED) AdaptivePerformanceEngine.current() else null
+
+    /**
+     * Optimizer settings with adaptive scan intervals when the engine is active.
+     * OCR/retry/cpu strategies always come from [PerformanceOptimizer] (fallback).
+     */
+    fun getEffectiveOptimizerSettings(): PerformanceOptimizer.Settings? {
+        val base = getOptimizerSettings() ?: return null
+        if (!ADAPTIVE_PERFORMANCE_ENABLED) return base
+        return try {
+            val adaptive = getAdaptiveParams() ?: return base
+            base.copy(
+                idleScanIntervalMs = adaptive.effectiveIdleScanIntervalMs(),
+                overlayScanIntervalMs = adaptive.overlayScanIntervalMs,
+                noCardScanIntervalMs = adaptive.effectiveNoCardScanIntervalMs()
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "getEffectiveOptimizerSettings adaptive fallback", e)
+            base
+        }
+    }
+
+    fun getEffectiveScanIntervals(): ScanIntervals? {
+        val optimizer = getOptimizerSettings()
+        if (!ADAPTIVE_PERFORMANCE_ENABLED) {
+            return optimizer?.let {
+                ScanIntervals(it.idleScanIntervalMs, it.overlayScanIntervalMs, it.noCardScanIntervalMs)
+            }
+        }
+        return try {
+            getAdaptiveParams()?.let {
+                ScanIntervals(
+                    it.effectiveIdleScanIntervalMs(),
+                    it.overlayScanIntervalMs,
+                    it.effectiveNoCardScanIntervalMs()
+                )
+            } ?: optimizer?.let {
+                ScanIntervals(it.idleScanIntervalMs, it.overlayScanIntervalMs, it.noCardScanIntervalMs)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "getEffectiveScanIntervals adaptive fallback", e)
+            optimizer?.let {
+                ScanIntervals(it.idleScanIntervalMs, it.overlayScanIntervalMs, it.noCardScanIntervalMs)
+            }
+        }
+    }
+
+    /** Minimum gap between OCR runs when adaptive mode supplies a floor; null otherwise. */
+    fun getEffectiveOcrMinIntervalMs(): Long? {
+        if (!ADAPTIVE_PERFORMANCE_ENABLED) return null
+        return try {
+            getAdaptiveParams()?.effectiveOcrMinIntervalMs()
+        } catch (e: Exception) {
+            Log.w(TAG, "getEffectiveOcrMinIntervalMs adaptive fallback", e)
+            null
+        }
+    }
 
     fun refreshAdaptiveParams(context: Context? = null) {
+        if (!ADAPTIVE_PERFORMANCE_ENABLED) return
         val perf = profile ?: return
-        val device = ProfileManager.getProfile()
+        try {
+            val device = resolveDeviceProfile(context) ?: return
+            val effectiveProfile = perf.copy(tier = PerformanceOptimizer.getCurrentTier())
+            if (AdaptivePerformanceEngine.current() == null) {
+                AdaptivePerformanceEngine.build(effectiveProfile, device)
+            } else {
+                AdaptivePerformanceEngine.refresh(effectiveProfile, device, preserveRuntimeNudge = true)
+            }
+            AdaptiveParamsApplicator.applyFromManager()
+        } catch (e: Exception) {
+            Log.w(TAG, "refreshAdaptiveParams failed — Optimizer fallback only", e)
+        }
+    }
+
+    private fun initAdaptiveEngine(context: Context, perf: PerformanceProfile) {
+        if (!ADAPTIVE_PERFORMANCE_ENABLED) return
+        try {
+            val device = resolveDeviceProfile(context) ?: return
+            val effectiveProfile = perf.copy(tier = PerformanceOptimizer.getCurrentTier())
+            AdaptivePerformanceEngine.build(effectiveProfile, device)
+            AdaptiveParamsApplicator.applyFromManager()
+        } catch (e: Exception) {
+            Log.w(TAG, "Adaptive engine init failed — Optimizer fallback only", e)
+        }
+    }
+
+    private fun resolveDeviceProfile(context: Context?): DeviceProfile? =
+        ProfileManager.getProfile()
             ?: context?.let { ctx ->
                 ScreenMetrics.toDeviceProfile(ScreenMetrics.collect(ctx.applicationContext))
             }
-            ?: return
-        val effectiveProfile = perf.copy(tier = PerformanceOptimizer.getCurrentTier())
-        AdaptivePerformanceEngine.refresh(effectiveProfile, device, preserveRuntimeNudge = true)
-    }
 
     fun shouldSkipFullScreenWhenCalibrated(): Boolean {
         val strategy = getOcrStrategy() ?: return false
@@ -159,5 +255,6 @@ object PerformanceManager {
         MemoryMonitor.resetForTests()
         CPUOptimizer.resetForTests()
         AdaptivePerformanceEngine.resetForTests()
+        AdaptiveParamsApplicator.resetForTests()
     }
 }
