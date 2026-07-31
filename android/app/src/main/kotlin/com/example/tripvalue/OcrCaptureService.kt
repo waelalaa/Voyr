@@ -30,6 +30,7 @@ import androidx.core.app.NotificationCompat
 import com.example.tripvalue.detection.AccessibilityParser
 import com.example.tripvalue.detection.DeviceProfile
 import com.example.tripvalue.detection.RideDetectionCoordinator
+import com.example.tripvalue.accessibility.AccessibilityNodeReader
 import com.example.tripvalue.device.ProfileManager
 import com.example.tripvalue.performance.AdaptiveParamsApplicator
 import com.example.tripvalue.performance.CPUOptimizer
@@ -163,6 +164,9 @@ class OcrCaptureService : Service() {
         )
         /** When true, run full-screen OCR after overlay for payment/refinement only. */
         const val BACKGROUND_OCR_REFINEMENT_ENABLED = true
+        private const val IDLE_OCR_DEDUP_TTL_MS = 2_500L
+        private const val OVERLAY_IDLE_SCAN_MIN_MS = 380L
+        private const val OVERLAY_WATCH_OCR_MIN_MS = 3_000L
         @Volatile
         private var activeInstance: OcrCaptureService? = null
 
@@ -229,6 +233,9 @@ class OcrCaptureService : Service() {
                 service.suppressedTrip = Double.NaN
                 service.clearOfferPresentationGate("new_accessibility_offer")
                 service.rideDetectionCoordinator.invalidateCardCache("new_accessibility_offer")
+                service.lastIdleOcrScreenHash = 0
+                service.lastIdleOcrScreenHashAtMs = 0L
+                service.resetBackgroundOcrRefinementState()
                 Log.d("TripValueOCR", "OFFER_PRESENTATION_GATE_CLEARED_NEW_OFFER")
                 Log.d("TripValueOCR", "OVERLAY_SUPPRESSION_CLEARED_NEW_ACCESSIBILITY_OFFER")
                 Log.i(
@@ -237,7 +244,7 @@ class OcrCaptureService : Service() {
                 )
 
                 if (service.tryShowOverlayFromAccessibilityOffer("accessibility_offer")) {
-                    if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
+                    if (service.shouldScheduleBackgroundOcrRefinement()) {
                         service.scheduleBackgroundOcrRefinement("accessibility_offer")
                     }
                 } else {
@@ -310,6 +317,21 @@ class OcrCaptureService : Service() {
             if (service.ocrInFlight.get() || now - service.lastFastScanBurstAtMs < 250L) return
             service.lastFastScanBurstAtMs = now
             service.consecutiveNoCardFrames = 0
+            if (MyAccessibilityService.hasSufficientFreshAccessibilityOffer()) {
+                service.mainHandler.post {
+                    if (service.tryShowOverlayFromAccessibilityOffer(
+                            "fast_scan_a11y",
+                            scheduleOcrFallback = false
+                        )
+                    ) {
+                        if (service.shouldScheduleBackgroundOcrRefinement()) {
+                            service.scheduleBackgroundOcrRefinement("fast_scan_a11y")
+                        }
+                    }
+                }
+                Log.d("TripValueOCR", "FAST_SCAN_BURST_A11Y_OVERLAY_ONLY")
+                return
+            }
             service.handler.post { service.captureAndAnalyze() }
             Log.d("TripValueOCR", "FAST_SCAN_BURST_REQUESTED_BY_ACCESSIBILITY")
         }
@@ -390,6 +412,20 @@ class OcrCaptureService : Service() {
     @Volatile
     private var backgroundOcrRefinementRequested = false
     private var backgroundOcrStartedAtMs = 0L
+    @Volatile
+    private var backgroundOcrRefinementCompleted = false
+    @Volatile
+    private var backgroundOcrRefinementOfferKey = ""
+    @Volatile
+    private var stopBackgroundOcrUntilChange = false
+    @Volatile
+    private var lastIdleOcrScreenHash = 0
+    @Volatile
+    private var lastIdleOcrScreenHashAtMs = 0L
+    @Volatile
+    private var lastOverlayWatchOcrAtMs = 0L
+    @Volatile
+    private var lastOverlayWatchScreenHash = 0
 
     @Volatile
     private var overlayView: View? = null
@@ -547,6 +583,10 @@ class OcrCaptureService : Service() {
                         // with full-screen ML Kit every ~120 ms needlessly
                         // competes with Uber's map while the banner is open.
                         isDecisionOverlayVisible() && currentOverlayIsReservation -> 180L
+                        isDecisionOverlayVisible() && stopBackgroundOcrUntilChange ->
+                            maxOf(overlayMs * 4, OVERLAY_IDLE_SCAN_MIN_MS * 4, 2_000L)
+                        isDecisionOverlayVisible() && !backgroundOcrRefinementRequested ->
+                            maxOf(overlayMs * 2, OVERLAY_IDLE_SCAN_MIN_MS)
                         isDecisionOverlayVisible() -> overlayMs
                         // Full-screen ML Kit competes with Uber's live map for
                         // memory bandwidth/GPU resources on low-end phones.
@@ -565,12 +605,126 @@ class OcrCaptureService : Service() {
     }
 
     private fun shouldSkipOcrForFreshAccessibility(): Boolean {
-        if (!PerformanceManager.skipOcrWhenA11yFresh()) return false
-        return MyAccessibilityService.hasSufficientFreshAccessibilityOffer()
+        if (!MyAccessibilityService.hasSufficientFreshAccessibilityOffer()) return false
+        return PerformanceManager.skipOcrWhenA11yFresh()
+    }
+
+    private fun shouldScheduleBackgroundOcrRefinement(): Boolean {
+        if (!BACKGROUND_OCR_REFINEMENT_ENABLED) return false
+        val offerKey = MyAccessibilityService.getAccessibilityOfferKey().ifEmpty { lastKey }
+        if (
+            backgroundOcrRefinementCompleted &&
+            offerKey.isNotEmpty() &&
+            offerKey == backgroundOcrRefinementOfferKey
+        ) {
+            val paymentPending = overlayPaymentView != null &&
+                MyAccessibilityService.parsePaymentMethodFromScreenText(
+                    MyAccessibilityService.getLatestOfferScreenText()
+                ) == null &&
+                lastPaymentCardCash == null &&
+                PaymentCache.isCashOrNull() == null
+            return paymentPending
+        }
+        return true
+    }
+
+    private fun markBackgroundOcrRefinementCompleted() {
+        backgroundOcrRefinementCompleted = true
+        backgroundOcrRefinementOfferKey = MyAccessibilityService.getAccessibilityOfferKey()
+            .ifEmpty { lastKey }
+        backgroundOcrRefinementRequested = false
+        val paymentPending = overlayPaymentView != null &&
+            MyAccessibilityService.parsePaymentMethodFromScreenText(
+                MyAccessibilityService.getLatestOfferScreenText()
+            ) == null &&
+            lastPaymentCardCash == null &&
+            PaymentCache.isCashOrNull() == null
+        if (!paymentPending) {
+            stopBackgroundOcrUntilChange = true
+            Log.d("TripValueOCR", "BACKGROUND_OCR_STOPPED_UNTIL_CHANGE")
+        }
+    }
+
+    private fun resetBackgroundOcrRefinementState() {
+        backgroundOcrRefinementCompleted = false
+        backgroundOcrRefinementOfferKey = ""
+        backgroundOcrRefinementRequested = false
+        backgroundOcrStartedAtMs = 0L
+        stopBackgroundOcrUntilChange = false
+        lastOverlayWatchOcrAtMs = 0L
+        lastOverlayWatchScreenHash = 0
+    }
+
+    private fun attemptAccessibilityOverlayBeforeCapture(): Boolean {
+        if (!MyAccessibilityService.hasSufficientFreshAccessibilityOffer()) return false
+
+        val offerKey = MyAccessibilityService.getAccessibilityOfferKey()
+        val overlayVisible = overlayView != null || overlayCloseView != null
+        if (
+            overlayVisible &&
+            offerKey.isNotEmpty() &&
+            offerKey == lastKey
+        ) {
+            return true
+        }
+
+        if (tryShowOverlayFromAccessibilityOffer("pre_capture_a11y_complete", scheduleOcrFallback = false)) {
+            if (shouldScheduleBackgroundOcrRefinement()) {
+                scheduleBackgroundOcrRefinement("pre_capture_a11y_complete")
+            }
+            return true
+        }
+
+        if (shouldSkipOcrForFreshAccessibility()) {
+            Log.d("TripValueOCR", "OCR_SKIPPED_A11Y_FRESH pre_capture")
+            AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_A11Y_FRESH")
+            if (shouldScheduleBackgroundOcrRefinement()) {
+                scheduleBackgroundOcrRefinement("ocr_skipped_a11y_fresh")
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun shouldSkipOcrForUnchangedScreen(): Boolean {
+        if (backgroundOcrRefinementRequested) return false
+
+        val overlayVisible = overlayView != null || overlayCloseView != null
+        val screenText = MyAccessibilityService.getLatestOfferScreenText()
+        if (screenText.isBlank()) return false
+
+        val hash = AccessibilityNodeReader.contentHash(screenText)
+        val offerKey = MyAccessibilityService.getAccessibilityOfferKey()
+        val now = SystemClock.elapsedRealtime()
+        val hashUnchanged = hash == lastIdleOcrScreenHash &&
+            now - lastIdleOcrScreenHashAtMs < IDLE_OCR_DEDUP_TTL_MS
+        val offerUnchanged = offerKey.isNotEmpty() && offerKey == lastKey
+
+        if (overlayVisible && hashUnchanged && offerUnchanged) {
+            Log.d("TripValueOCR", "OCR_SKIPPED_UNCHANGED_SCREEN overlay hash=$hash key=$offerKey")
+            AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_UNCHANGED_SCREEN")
+            AcceptanceDiagnostics.append(this, "SKIPPED_DUPLICATE_SCREEN", "hash=$hash key=$offerKey")
+            return true
+        }
+
+        if (!overlayVisible && hashUnchanged) {
+            Log.d("TripValueOCR", "OCR_SKIPPED_UNCHANGED_SCREEN idle hash=$hash")
+            AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_UNCHANGED_SCREEN")
+            AcceptanceDiagnostics.append(this, "SKIPPED_DUPLICATE_SCREEN", "hash=$hash")
+            return true
+        }
+
+        lastIdleOcrScreenHash = hash
+        lastIdleOcrScreenHashAtMs = now
+        return false
     }
 
     private fun scheduleBackgroundOcrRefinement(source: String) {
         if (!BACKGROUND_OCR_REFINEMENT_ENABLED) return
+        if (!shouldScheduleBackgroundOcrRefinement() && source != "payment_pending") {
+            Log.d("TripValueOCR", "BACKGROUND_OCR_SKIP_ALREADY_DONE source=$source")
+            return
+        }
         if (ocrInFlight.get()) {
             handler.postDelayed({ scheduleBackgroundOcrRefinement(source) }, 300L)
             return
@@ -656,6 +810,9 @@ class OcrCaptureService : Service() {
                 fullResult = fullResult
             )
         }
+        if (!paymentPending) {
+            markBackgroundOcrRefinementCompleted()
+        }
     }
 
     private fun processFreshAccessibilityOfferWithoutOcr(bitmap: Bitmap) {
@@ -665,7 +822,7 @@ class OcrCaptureService : Service() {
             showCompactPendingOfferFromStore("ocr_skipped_a11y_fresh", scheduleOcrFallback = false)
         }
         releaseOcrInFlight()
-        if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
+        if (BACKGROUND_OCR_REFINEMENT_ENABLED && shouldScheduleBackgroundOcrRefinement()) {
             scheduleBackgroundOcrRefinement("ocr_skipped_a11y_fresh")
         }
         if (!bitmap.isRecycled) bitmap.recycle()
@@ -683,28 +840,56 @@ class OcrCaptureService : Service() {
     }
 
     private fun captureAndAnalyze() {
-        if (ocrInFlight.get()) {
-            Log.d("TripValueOCR", "OCR_SKIPPED_IN_FLIGHT")
-            AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_IN_FLIGHT")
-            return
-        }
         if (!MyAccessibilityService.isOcrCaptureForegroundAllowed()) return
 
-        // Overlay-first: complete accessibility offer → paint immediately;
-        // primary path never waits for recognizer.process().
-        if (overlayView == null && overlayCloseView == null) {
-            if (tryShowOverlayFromAccessibilityOffer("pre_capture_a11y_complete", scheduleOcrFallback = false)) {
-                if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
-                    scheduleBackgroundOcrRefinement("pre_capture_a11y_complete")
+        // A11y-complete rides must never wait for primary OCR, bitmap capture,
+        // or ocrInFlight — overlay-first is the only acceptable first paint.
+        if (MyAccessibilityService.hasSufficientFreshAccessibilityOffer()) {
+            val offerKey = MyAccessibilityService.getAccessibilityOfferKey()
+            val overlayVisible = overlayView != null || overlayCloseView != null
+            if (overlayVisible && offerKey.isNotEmpty() && offerKey == lastKey) {
+                if (shouldSkipOcrForUnchangedScreen()) return
+                if (stopBackgroundOcrUntilChange) return
+            } else if (
+                tryShowOverlayFromAccessibilityOffer(
+                    "capture_a11y_first",
+                    scheduleOcrFallback = false
+                )
+            ) {
+                if (shouldScheduleBackgroundOcrRefinement()) {
+                    scheduleBackgroundOcrRefinement("capture_a11y_first")
+                }
+                return
+            } else if (shouldSkipOcrForFreshAccessibility()) {
+                Log.d("TripValueOCR", "OCR_SKIPPED_A11Y_FRESH capture_entry")
+                AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_A11Y_FRESH")
+                if (shouldScheduleBackgroundOcrRefinement()) {
+                    scheduleBackgroundOcrRefinement("ocr_skipped_a11y_fresh")
                 }
                 return
             }
         }
 
+        if (ocrInFlight.get()) {
+            Log.d("TripValueOCR", "OCR_SKIPPED_IN_FLIGHT")
+            AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_IN_FLIGHT")
+            return
+        }
+
+        if (attemptAccessibilityOverlayBeforeCapture()) return
+
         val ocrMinGapMs = PerformanceManager.getEffectiveOcrMinIntervalMs()
         if (ocrMinGapMs != null && lastOcrStartedAtMs > 0L) {
             val elapsed = SystemClock.elapsedRealtime() - lastOcrStartedAtMs
             if (elapsed < ocrMinGapMs) return
+        }
+
+        if (shouldSkipOcrForUnchangedScreen()) return
+        if (stopBackgroundOcrUntilChange &&
+            (overlayView != null || overlayCloseView != null) &&
+            !backgroundOcrRefinementRequested
+        ) {
+            return
         }
 
         // Keep scanning while the banner is visible. This is the reliable
@@ -835,6 +1020,16 @@ class OcrCaptureService : Service() {
                             "accessibility=$accessibilityCashPayment tripMinutes=$currentFrameTripMinutes"
                     )
                     Log.d("TripValueOCR", fullText)
+
+                    if (MyAccessibilityService.hasSufficientFreshAccessibilityOffer()) {
+                        tryShowOverlayFromAccessibilityOffer(
+                            "ocr_callback_a11y_guard",
+                            scheduleOcrFallback = false
+                        )
+                        releaseOcrInFlight()
+                        bitmap.recycle()
+                        return@addOnSuccessListener
+                    }
 
                     if (overlayView != null || overlayCloseView != null) {
                         applyBackgroundOcrRefinement(fullText, fullResult, bitmap)
@@ -1186,6 +1381,29 @@ class OcrCaptureService : Service() {
             if (!source.isRecycled) source.recycle()
             return
         }
+        val screenText = MyAccessibilityService.getLatestOfferScreenText()
+        val screenHash = if (screenText.isNotBlank()) {
+            AccessibilityNodeReader.contentHash(screenText)
+        } else {
+            0
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (stopBackgroundOcrUntilChange && screenHash != 0 && screenHash == lastOverlayWatchScreenHash) {
+            releaseOcrInFlight()
+            if (!source.isRecycled) source.recycle()
+            return
+        }
+        if (
+            screenHash != 0 &&
+            screenHash == lastOverlayWatchScreenHash &&
+            now - lastOverlayWatchOcrAtMs < OVERLAY_WATCH_OCR_MIN_MS
+        ) {
+            releaseOcrInFlight()
+            if (!source.isRecycled) source.recycle()
+            return
+        }
+        lastOverlayWatchOcrAtMs = now
+        lastOverlayWatchScreenHash = screenHash
         // Long-distance cards are taller and Uber moves the product anchor
         // above the normal 42% crop boundary (for example the 609.77 / 96 km
         // card). Cropping that layout cut "UberX Saver" in half and produced
@@ -1276,6 +1494,12 @@ class OcrCaptureService : Service() {
         lastOverlayPickup = Double.NaN
         lastOverlayTrip = Double.NaN
         pendingOverlayAfterCapture = null
+        lastIdleOcrScreenHash = 0
+        lastIdleOcrScreenHashAtMs = 0L
+        stopBackgroundOcrUntilChange = false
+        lastOverlayWatchOcrAtMs = 0L
+        lastOverlayWatchScreenHash = 0
+        resetBackgroundOcrRefinementState()
         Log.d("TripValueOCR", "OCR Reset reason=$reason")
     }
 
@@ -1407,11 +1631,10 @@ class OcrCaptureService : Service() {
             "COMPACT_PENDING_OFFER source=$source fare=${pending.fare} " +
                 "pickup=${pending.pickup} trip=${pending.trip}"
         )
-        handleParsedRide(
+        return handleParsedRide(
             parsedRide,
             compactForceReplace = replacingOffer
         )
-        return true
     }
 
     /**
@@ -1426,13 +1649,18 @@ class OcrCaptureService : Service() {
             return false
         }
         tryAccessibilityArabicOffer()?.let { accessibilityRide ->
+            val key = offerPresentationKey(accessibilityRide)
+            if (shouldSkipDuplicatePresentation(key)) {
+                Log.d("TripValueOCR", "SKIPPED_DUPLICATE_RIDE key=$key source=$source")
+                AcceptanceDiagnostics.append(this, "SKIPPED_DUPLICATE_RIDE", "key=$key source=$source")
+                return true
+            }
             Log.d(
                 "TripValueOCR",
                 "OVERLAY_FIRST_A11Y source=$source fare=${accessibilityRide.fare} " +
                     "pickup=${accessibilityRide.pickup} trip=${accessibilityRide.trip}"
             )
-            handleParsedRide(accessibilityRide)
-            return true
+            return handleParsedRide(accessibilityRide)
         }
         return showCompactPendingOfferFromStore(source, scheduleOcrFallback)
     }
@@ -1446,7 +1674,7 @@ class OcrCaptureService : Service() {
             return false
         }
         releaseOcrInFlight()
-        if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
+        if (shouldScheduleBackgroundOcrRefinement()) {
             scheduleBackgroundOcrRefinement("early_a11y_before_ocr")
         }
         if (!bitmap.isRecycled) bitmap.recycle()
@@ -2255,7 +2483,7 @@ class OcrCaptureService : Service() {
         ocrText: String? = null,
         bitmap: Bitmap? = null,
         fullResult: Text? = null
-    ) {
+    ): Boolean {
         val presentedRide = PresentedRideStore.snapshotFresh()
         val isSwappedRepeat = presentedRide != null &&
             kotlin.math.abs(parsed.fare - presentedRide.fare) <= 0.05 &&
@@ -2267,11 +2495,11 @@ class OcrCaptureService : Service() {
                 "REJECTED_SWAPPED_REPEAT fare=${parsed.fare} " +
                     "pickup=${parsed.pickup} trip=${parsed.trip}"
             )
-            return
+            return false
         }
 
         if (!compactForceReplace && shouldRejectLockedFareChange(parsed)) {
-            return
+            return false
         }
 
         if (SystemClock.elapsedRealtime() < suppressOverlayUntilMs) {
@@ -2284,7 +2512,7 @@ class OcrCaptureService : Service() {
                     kotlin.math.abs(parsed.trip - suppressedTrip) <= 0.20
             if (sameDismissedRide) {
                 Log.d("TripValueOCR", "OVERLAY_SUPPRESSED_SAME_DISMISSED_RIDE")
-                return
+                return false
             }
 
             // Immediately after Uber replaces/closes a card, its transitional
@@ -2306,7 +2534,7 @@ class OcrCaptureService : Service() {
                     "TRANSITIONAL_FRAME_REJECTED fare=${parsed.fare} " +
                         "pickup=${parsed.pickup} trip=${parsed.trip} ageMs=$transitionAgeMs"
                 )
-                return
+                return false
             }
 
             // A genuinely different offer must never wait for the old card's
@@ -2325,7 +2553,7 @@ class OcrCaptureService : Service() {
                     "TripValueOCR",
                     "OVERLAY_FARE_LOCKED_SKIP_SECOND_FRAME fare=${parsed.fare} locked=$lockedOverlayFareTrust"
                 )
-                return
+                return false
             }
             if (overlayVisible) {
                 val sameDistances = !lastOverlayPickup.isNaN() && !lastOverlayTrip.isNaN() &&
@@ -2334,7 +2562,7 @@ class OcrCaptureService : Service() {
                 val differentFare = !lastOverlayFare.isNaN() &&
                     kotlin.math.abs(parsed.fare - lastOverlayFare) > 0.08
                 if (!sameDistances || !differentFare) {
-                    return
+                    return false
                 }
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val previous = unconfirmedRide
@@ -2352,7 +2580,7 @@ class OcrCaptureService : Service() {
                         "TripValueOCR",
                         "FARE_AWAITING_SECOND_FRAME_UPDATE fare=${parsed.fare} pickup=${parsed.pickup} trip=${parsed.trip}"
                     )
-                    return
+                    return false
                 }
                 Log.d("TripValueOCR", "FARE_CONFIRMED_UPDATE fare=${parsed.fare}")
                 unconfirmedRide = null
@@ -2375,7 +2603,7 @@ class OcrCaptureService : Service() {
         // Uber cards in this app use fares from 10 through 7000 EGP.
         if (parsed.fare !in 10.0..7000.0) {
             Log.d("TripValueOCR", "REJECTED_FARE_RANGE fare=${parsed.fare}")
-            return
+            return false
         }
 
         val pickupInRange = parsed.isReservation || parsed.pickup in 0.1..50.0
@@ -2384,7 +2612,7 @@ class OcrCaptureService : Service() {
                 "TripValueOCR",
                 "REJECTED_DISTANCE_RANGE pickup=${parsed.pickup} trip=${parsed.trip}"
             )
-            return
+            return false
         }
 
         val totalDistance = parsed.pickup + parsed.trip
@@ -2402,7 +2630,7 @@ class OcrCaptureService : Service() {
         // مثال 480 من تقييم 4.80 أو 257 من عنوان.
         if (!parsed.isReservation && parsed.fare >= 250.0 && totalDistance < 10.0) {
             Log.d("TripValueOCR", "REJECTED_SUSPICIOUS_FARE fare=${parsed.fare} total=$totalDistance rate=$rate")
-            return
+            return false
         }
 
         // الحساب الصحيح:
@@ -2425,13 +2653,14 @@ class OcrCaptureService : Service() {
         // distance is still a different booking and is shown immediately.
         if (parsed.isReservation && key == displayedReservationKey) {
             Log.d("TripValueOCR", "RESERVATION_DUPLICATE_PRESENTATION_SKIPPED key=$key")
-            return
+            return false
         }
 
         // Present one banner per physical Uber card. Non-compact phones keep
         // the gate until card_gone clears lastKey so an auto-hidden banner
         // cannot respawn on the same card.
         if (!shouldSkipDuplicatePresentation(key, now) || compactForceReplace) {
+            stopBackgroundOcrUntilChange = false
             val session = ensureSessionForPresentation(parsed, key)
             RideSessionManager.updateState(
                 RideSessionState.READY,
@@ -2511,8 +2740,9 @@ class OcrCaptureService : Service() {
             if (paymentOverlay == null) {
                 scheduleBackgroundOcrRefinement("payment_pending")
             }
-
+            return true
         }
+        return false
     }
 
 
@@ -5065,6 +5295,9 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             overlayCloseView = null
             overlayPaymentView = null
             currentOverlayIsReservation = false
+            stopBackgroundOcrUntilChange = false
+            lastOverlayWatchOcrAtMs = 0L
+            lastOverlayWatchScreenHash = 0
             // Compact: allow a later card with the same numbers after hide.
             // A71 keeps lastKey until card_gone / session finish so auto-hide
             // cannot respawn the same physical offer.

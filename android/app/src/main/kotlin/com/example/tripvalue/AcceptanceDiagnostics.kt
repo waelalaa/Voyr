@@ -21,6 +21,12 @@ object AcceptanceDiagnostics {
     @Volatile
     private var pipelineOfferFirstSeenAtMs: Long = 0L
 
+    @Volatile
+    private var pipelineAccessibilityCompleteAtMs: Long = 0L
+
+    @Volatile
+    private var pipelineSessionStartedAtMs: Long = 0L
+
     /** Marks the start of an offer pipeline for total-latency reporting. */
     fun markA11yOfferDetected(
         context: Context,
@@ -28,8 +34,13 @@ object AcceptanceDiagnostics {
         pickup: Double,
         trip: Double
     ) {
-        pipelineOfferFirstSeenAtMs = SystemClock.elapsedRealtime()
-        append(context, "A11Y_OFFER_DETECTED", "fare=$fare pickup=$pickup trip=$trip")
+        val now = SystemClock.elapsedRealtime()
+        pipelineOfferFirstSeenAtMs = now
+        pipelineAccessibilityCompleteAtMs = 0L
+        pipelineSessionStartedAtMs = now
+        val details = "fare=$fare pickup=$pickup trip=$trip elapsedMs=0 a11yLatencyMs=0"
+        append(context, "A11Y_OFFER_DETECTED", details)
+        append(context, "A11Y_DETECTED", details)
     }
 
     fun markOcrStart(context: Context) {
@@ -50,15 +61,40 @@ object AcceptanceDiagnostics {
         pickup: Double,
         trip: Double
     ) {
+        val now = SystemClock.elapsedRealtime()
+        pipelineAccessibilityCompleteAtMs = now
+        val a11yLatencyMs = pipelineOfferFirstSeenAtMs.takeIf { it > 0L }?.let { start ->
+            now - start
+        }
+        val latencySuffix = a11yLatencyMs?.let { " a11yLatencyMs=$it" }.orEmpty()
         append(
             context,
             "ACCESSIBILITY_COMPLETE",
-            "fare=$fare pickup=$pickup trip=$trip"
+            "fare=$fare pickup=$pickup trip=$trip$latencySuffix elapsedMs=${a11yLatencyMs ?: 0L}"
+        )
+    }
+
+    fun markSkippedDuplicateRide(context: Context, key: String, source: String = "") {
+        append(
+            context,
+            "SKIPPED_DUPLICATE_RIDE",
+            "key=$key source=$source".trim()
+        )
+    }
+
+    fun markSkippedDuplicateScreen(context: Context, hash: Int, key: String = "") {
+        append(
+            context,
+            "SKIPPED_DUPLICATE_SCREEN",
+            "hash=$hash key=$key".trim()
         )
     }
 
     fun markOverlayReady(context: Context) {
-        append(context, "OVERLAY_READY", "")
+        val elapsedMs = pipelineOfferFirstSeenAtMs.takeIf { it > 0L }?.let { start ->
+            SystemClock.elapsedRealtime() - start
+        } ?: 0L
+        append(context, "OVERLAY_READY", "elapsedMs=$elapsedMs")
     }
 
     fun markOcrBackgroundStart(context: Context) {
@@ -91,25 +127,58 @@ object AcceptanceDiagnostics {
         rate: Double,
         isGood: Boolean
     ) {
-        append(context, "TRIP_VALUE_CALCULATED", "rate=$rate isGood=$isGood")
+        val elapsedMs = pipelineOfferFirstSeenAtMs.takeIf { it > 0L }?.let { start ->
+            SystemClock.elapsedRealtime() - start
+        } ?: 0L
+        append(
+            context,
+            "TRIP_VALUE_CALCULATED",
+            "rate=$rate isGood=$isGood elapsedMs=$elapsedMs"
+        )
     }
 
     fun markOverlayRender(context: Context) {
+        val now = SystemClock.elapsedRealtime()
         val pipelineMs = pipelineOfferFirstSeenAtMs.takeIf { it > 0L }?.let { firstSeen ->
-            SystemClock.elapsedRealtime() - firstSeen
+            now - firstSeen
         }
-        append(
-            context,
-            "OVERLAY_RENDER",
-            pipelineMs?.let { "pipelineMs=$it" }.orEmpty()
-        )
+        val overlayLatencyMs = pipelineAccessibilityCompleteAtMs.takeIf { it > 0L }?.let { completeAt ->
+            now - completeAt
+        }
+        val details = buildString {
+            pipelineMs?.let { append("pipelineMs=$it ") }
+            overlayLatencyMs?.let { append("overlayLatencyMs=$it ") }
+            append("elapsedMs=${pipelineMs ?: 0L}")
+        }.trim()
+        append(context, "OVERLAY_RENDER", details)
         pipelineMs?.let {
-            append(context, "PIPELINE_TOTAL_MS", "$it")
-            append(context, "OVERLAY_FIRST_PAINT_MS", "$it")
+            append(context, "PIPELINE_TOTAL_MS", "pipelineMs=$it elapsedMs=$it")
+            append(context, "OVERLAY_FIRST_PAINT_MS", "overlayLatencyMs=${overlayLatencyMs ?: it} pipelineMs=$it elapsedMs=$it")
         }
     }
 
-    /** Latest pipeline markers for live Performance UI (most recent wins). */
+    private val pipelineMetricEvents = setOf(
+        "A11Y_OFFER_DETECTED",
+        "A11Y_DETECTED",
+        "ACCESSIBILITY_COMPLETE",
+        "PENDING_RIDE_CREATED",
+        "TRIP_VALUE_CALCULATED",
+        "OVERLAY_READY",
+        "OVERLAY_RENDER",
+        "OVERLAY_FIRST_PAINT_MS",
+        "PIPELINE_TOTAL_MS",
+        "OCR_START",
+        "OCR_END",
+        "OCR_BACKGROUND_START",
+        "OCR_BACKGROUND_END",
+        "OCR_SKIPPED_A11Y_FRESH",
+        "OCR_SKIPPED_IN_FLIGHT",
+        "OCR_SKIPPED_UNCHANGED_SCREEN",
+        "SKIPPED_DUPLICATE_RIDE",
+        "SKIPPED_DUPLICATE_SCREEN"
+    )
+
+    /** Latest pipeline markers for live Performance UI (most recent ride session). */
     fun latestPipelineMetrics(context: Context): Map<String, String> {
         synchronized(lock) {
             val preferences = context.getSharedPreferences(
@@ -123,29 +192,21 @@ object AcceptanceDiagnostics {
                 .filter { it.isNotBlank() }
                 .toList()
             val metrics = mutableMapOf<String, String>()
+            var sessionBoundarySeen = false
             for (line in entries.asReversed()) {
                 val parts = line.split(" | ", limit = 3)
                 if (parts.size < 2) continue
                 val event = parts[1].trim()
                 val details = parts.getOrNull(2).orEmpty().trim()
-                when (event) {
-                    "A11Y_OFFER_DETECTED",
-                    "ACCESSIBILITY_COMPLETE",
-                    "PENDING_RIDE_CREATED",
-                    "TRIP_VALUE_CALCULATED",
-                    "OVERLAY_RENDER",
-                    "OVERLAY_FIRST_PAINT_MS",
-                    "PIPELINE_TOTAL_MS",
-                    "OCR_START",
-                    "OCR_END",
-                    "OCR_BACKGROUND_START",
-                    "OCR_BACKGROUND_END",
-                    "OCR_SKIPPED_A11Y_FRESH",
-                    "OCR_SKIPPED_IN_FLIGHT" -> if (!metrics.containsKey(event)) {
-                        metrics[event] = details
-                    }
+                if (event == "A11Y_OFFER_DETECTED" || event == "A11Y_DETECTED") {
+                    if (sessionBoundarySeen) break
+                    sessionBoundarySeen = true
                 }
-                if (metrics.size >= 12) break
+                if (!sessionBoundarySeen) continue
+                if (event in pipelineMetricEvents && !metrics.containsKey(event)) {
+                    metrics[event] = details
+                }
+                if (metrics.size >= 18) break
             }
             return metrics
         }
@@ -239,6 +300,8 @@ object AcceptanceDiagnostics {
                 .remove(LATEST_PERF_KEY)
                 .apply()
             pipelineOfferFirstSeenAtMs = 0L
+            pipelineAccessibilityCompleteAtMs = 0L
+            pipelineSessionStartedAtMs = 0L
         }
     }
 

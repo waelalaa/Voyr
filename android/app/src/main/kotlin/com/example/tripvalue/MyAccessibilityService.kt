@@ -54,6 +54,7 @@ class MyAccessibilityService : AccessibilityService() {
     private var nonClickRefreshQueued = false
     private var lastNonClickRefreshAtMs = 0L
     private var offerCardFirstSeenAtMs = 0L
+    private var lastProcessedOfferHash = ""
     private var cachedWindowText = ""
     private var cachedWindowTextHash = 0
     private var cachedWindowTextAtMs = 0L
@@ -866,6 +867,24 @@ class MyAccessibilityService : AccessibilityService() {
         val ride = parseAccessibilityOffer(rawText) ?: return null
         val key = "${ride.fare}-${ride.pickup}-${ride.trip}"
         val isNewOffer = isNewAccessibilityOffer(ride)
+        val normalizedHash = AccessibilityNodeReader.contentHash(rawText)
+
+        if (!isNewOffer) {
+            val sessionId = RideSessionManager.currentSessionId().orEmpty()
+            if (
+                key == lastProcessedOfferHash &&
+                key == accessibilityOfferKey &&
+                sessionId.isNotEmpty() &&
+                OcrCaptureService.isDecisionOverlayVisible()
+            ) {
+                AcceptanceDiagnostics.append(
+                    this,
+                    "SKIPPED_DUPLICATE_RIDE",
+                    "key=$key session=$sessionId hash=$normalizedHash"
+                )
+                return ride
+            }
+        }
 
         if (isNewOffer) {
             invalidateWindowTextCache()
@@ -915,13 +934,6 @@ class MyAccessibilityService : AccessibilityService() {
                     android.os.SystemClock.elapsedRealtime() - offerCardFirstSeenAtMs
                 Log.d(TAG, "DETECTION_LATENCY_MS=$detectionLatencyMs fare=${ride.fare}")
             }
-            OcrCaptureService.onNewAccessibilityOffer()
-            AcceptanceDiagnostics.append(
-                this,
-                "NEW_OFFER_REPLACED_PENDING",
-                "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
-            )
-            OcrCaptureService.requestFastScanBurst()
             AcceptanceDiagnostics.markA11yOfferDetected(
                 this,
                 fare = ride.fare,
@@ -936,11 +948,19 @@ class MyAccessibilityService : AccessibilityService() {
                     trip = ride.trip
                 )
             }
+            OcrCaptureService.onNewAccessibilityOffer()
+            AcceptanceDiagnostics.append(
+                this,
+                "NEW_OFFER_REPLACED_PENDING",
+                "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
+            )
+            OcrCaptureService.requestFastScanBurst()
             AcceptanceDiagnostics.append(
                 this,
                 "ACCESSIBILITY_OFFER_CACHED",
                 "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
             )
+            lastProcessedOfferHash = key
         } else if (
             !PendingRideStore.hasFresh() ||
                 PresentedRideStore.snapshotMatching(ride) == null
@@ -952,6 +972,7 @@ class MyAccessibilityService : AccessibilityService() {
             }
             accessibilityOfferRide = ride
             accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
+            lastProcessedOfferHash = key
         }
         return ride
     }
@@ -1004,6 +1025,7 @@ class MyAccessibilityService : AccessibilityService() {
         accessibilityOfferObservedAt = 0L
         accessibilityOfferKey = ""
         accessibilityOfferWasOverActiveTrip = false
+        lastProcessedOfferHash = ""
         offerCardFirstSeenAtMs = 0L
         if (discardPendingRide) PendingRideStore.discard("accessibility_cleared")
     }
@@ -1019,6 +1041,7 @@ class MyAccessibilityService : AccessibilityService() {
         accessibilityOfferObservedAt = 0L
         accessibilityOfferKey = ""
         accessibilityOfferWasOverActiveTrip = false
+        lastProcessedOfferHash = ""
         watchedOfferRide = null
         offerMissingChecks = 0
         offerCardFirstSeenAtMs = 0L
