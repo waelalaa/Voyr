@@ -948,13 +948,18 @@ class MyAccessibilityService : AccessibilityService() {
                     trip = ride.trip
                 )
             }
-            OcrCaptureService.onNewAccessibilityOffer()
+            com.example.tripvalue.pipeline.RidePipelineCoordinator.onAccessibilityOfferDetected(
+                ride = ride,
+                isNewOffer = true,
+                contentHash = normalizedHash,
+                source = "accessibility_offer"
+            )
             AcceptanceDiagnostics.append(
                 this,
                 "NEW_OFFER_REPLACED_PENDING",
                 "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"
             )
-            OcrCaptureService.requestFastScanBurst()
+            com.example.tripvalue.pipeline.RidePipelineCoordinator.onFastScanBurstRequested()
             AcceptanceDiagnostics.append(
                 this,
                 "ACCESSIBILITY_OFFER_CACHED",
@@ -973,6 +978,14 @@ class MyAccessibilityService : AccessibilityService() {
             accessibilityOfferRide = ride
             accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
             lastProcessedOfferHash = key
+            if (ride.fare > 0.0 && ride.pickup > 0.0 && ride.trip > 0.0) {
+                com.example.tripvalue.pipeline.RidePipelineCoordinator.onAccessibilityOfferDetected(
+                    ride = ride,
+                    isNewOffer = false,
+                    contentHash = normalizedHash,
+                    source = "accessibility_refresh"
+                )
+            }
         }
         return ride
     }
