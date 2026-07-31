@@ -44,6 +44,35 @@ object AcceptanceDiagnostics {
         append(context, reason, "")
     }
 
+    fun markAccessibilityComplete(
+        context: Context,
+        fare: Double,
+        pickup: Double,
+        trip: Double
+    ) {
+        append(
+            context,
+            "ACCESSIBILITY_COMPLETE",
+            "fare=$fare pickup=$pickup trip=$trip"
+        )
+    }
+
+    fun markOverlayReady(context: Context) {
+        append(context, "OVERLAY_READY", "")
+    }
+
+    fun markOcrBackgroundStart(context: Context) {
+        append(context, "OCR_BACKGROUND_START", "")
+    }
+
+    fun markOcrBackgroundEnd(context: Context, durationMs: Long) {
+        append(context, "OCR_BACKGROUND_END", "durationMs=$durationMs")
+    }
+
+    fun markOverlayUpdated(context: Context, reason: String) {
+        append(context, "OVERLAY_UPDATED", "reason=$reason")
+    }
+
     fun markOverlayRender(context: Context) {
         val pipelineMs = pipelineOfferFirstSeenAtMs.takeIf { it > 0L }?.let { firstSeen ->
             SystemClock.elapsedRealtime() - firstSeen
@@ -79,10 +108,16 @@ object AcceptanceDiagnostics {
             // Record its parsed values once in the recent window, while never
             // deduplicating decision events such as RIDE_SENT or REJECT_MATCHED.
             if (
-                event == "ACCESSIBILITY_OFFER_CACHED" &&
+                (event == "ACCESSIBILITY_OFFER_CACHED" || event == "ACCESSIBILITY_COMPLETE") &&
                 entries.takeLast(NOISY_DEDUP_WINDOW).any {
                     it.endsWith("| $event | $safeDetails")
                 }
+            ) {
+                return
+            }
+            if (
+                (event == "OCR_BACKGROUND_START" || event == "OCR_BACKGROUND_END") &&
+                entries.takeLast(8).any { it.contains("| $event |") }
             ) {
                 return
             }

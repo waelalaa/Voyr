@@ -920,6 +920,14 @@ class MyAccessibilityService : AccessibilityService() {
                 pickup = ride.pickup,
                 trip = ride.trip
             )
+            if (ride.fare > 0.0 && ride.pickup > 0.0 && ride.trip > 0.0) {
+                AcceptanceDiagnostics.markAccessibilityComplete(
+                    this,
+                    fare = ride.fare,
+                    pickup = ride.pickup,
+                    trip = ride.trip
+                )
+            }
             AcceptanceDiagnostics.append(
                 this,
                 "ACCESSIBILITY_OFFER_CACHED",
@@ -1456,11 +1464,16 @@ class MyAccessibilityService : AccessibilityService() {
         fun getFreshAccessibilityOffer(): PendingRide? =
             activeInstance?.freshAccessibilityOffer()
 
-        /** True when accessibility cached fare, distances, and payment method. */
-        fun hasCompleteFreshAccessibilityOffer(): Boolean {
+        /** True when accessibility cached fare and both distances (payment optional). */
+        fun hasSufficientFreshAccessibilityOffer(): Boolean {
             val service = activeInstance ?: return false
             val ride = service.freshAccessibilityOffer() ?: return false
-            if (ride.fare <= 0.0 || ride.pickup <= 0.0 || ride.trip <= 0.0) return false
+            return ride.fare > 0.0 && ride.pickup > 0.0 && ride.trip > 0.0
+        }
+
+        /** True when accessibility cached fare, distances, and payment method. */
+        fun hasCompleteFreshAccessibilityOffer(): Boolean {
+            if (!hasSufficientFreshAccessibilityOffer()) return false
             return parsePaymentMethodFromScreenText(latestUberScreenText) != null
         }
 
