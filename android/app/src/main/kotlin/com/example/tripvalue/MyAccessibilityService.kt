@@ -898,6 +898,14 @@ class MyAccessibilityService : AccessibilityService() {
             accessibilityOfferRide = ride
             accessibilityOfferObservedAt = android.os.SystemClock.elapsedRealtime()
             accessibilityOfferKey = key
+            if (ride.fare > 0.0 && ride.pickup > 0.0 && ride.trip > 0.0) {
+                AcceptanceDiagnostics.markPendingRideCreated(
+                    this,
+                    fare = ride.fare,
+                    pickup = ride.pickup,
+                    trip = ride.trip
+                )
+            }
             RideSessionManager.updateState(
                 RideSessionState.DETECTED,
                 "fare=${ride.fare} pickup=${ride.pickup} trip=${ride.trip}"

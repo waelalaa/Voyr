@@ -73,6 +73,27 @@ object AcceptanceDiagnostics {
         append(context, "OVERLAY_UPDATED", "reason=$reason")
     }
 
+    fun markPendingRideCreated(
+        context: Context,
+        fare: Double,
+        pickup: Double,
+        trip: Double
+    ) {
+        append(
+            context,
+            "PENDING_RIDE_CREATED",
+            "fare=$fare pickup=$pickup trip=$trip"
+        )
+    }
+
+    fun markTripValueCalculated(
+        context: Context,
+        rate: Double,
+        isGood: Boolean
+    ) {
+        append(context, "TRIP_VALUE_CALCULATED", "rate=$rate isGood=$isGood")
+    }
+
     fun markOverlayRender(context: Context) {
         val pipelineMs = pipelineOfferFirstSeenAtMs.takeIf { it > 0L }?.let { firstSeen ->
             SystemClock.elapsedRealtime() - firstSeen
@@ -82,7 +103,52 @@ object AcceptanceDiagnostics {
             "OVERLAY_RENDER",
             pipelineMs?.let { "pipelineMs=$it" }.orEmpty()
         )
-        pipelineMs?.let { append(context, "PIPELINE_TOTAL_MS", "$it") }
+        pipelineMs?.let {
+            append(context, "PIPELINE_TOTAL_MS", "$it")
+            append(context, "OVERLAY_FIRST_PAINT_MS", "$it")
+        }
+    }
+
+    /** Latest pipeline markers for live Performance UI (most recent wins). */
+    fun latestPipelineMetrics(context: Context): Map<String, String> {
+        synchronized(lock) {
+            val preferences = context.getSharedPreferences(
+                PREFERENCES_NAME,
+                Context.MODE_PRIVATE
+            )
+            val entries = preferences
+                .getString(ENTRIES_KEY, "")
+                .orEmpty()
+                .lineSequence()
+                .filter { it.isNotBlank() }
+                .toList()
+            val metrics = mutableMapOf<String, String>()
+            for (line in entries.asReversed()) {
+                val parts = line.split(" | ", limit = 3)
+                if (parts.size < 2) continue
+                val event = parts[1].trim()
+                val details = parts.getOrNull(2).orEmpty().trim()
+                when (event) {
+                    "A11Y_OFFER_DETECTED",
+                    "ACCESSIBILITY_COMPLETE",
+                    "PENDING_RIDE_CREATED",
+                    "TRIP_VALUE_CALCULATED",
+                    "OVERLAY_RENDER",
+                    "OVERLAY_FIRST_PAINT_MS",
+                    "PIPELINE_TOTAL_MS",
+                    "OCR_START",
+                    "OCR_END",
+                    "OCR_BACKGROUND_START",
+                    "OCR_BACKGROUND_END",
+                    "OCR_SKIPPED_A11Y_FRESH",
+                    "OCR_SKIPPED_IN_FLIGHT" -> if (!metrics.containsKey(event)) {
+                        metrics[event] = details
+                    }
+                }
+                if (metrics.size >= 12) break
+            }
+            return metrics
+        }
     }
 
     fun append(context: Context, event: String, details: String) {

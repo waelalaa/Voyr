@@ -169,6 +169,19 @@ class OcrCaptureService : Service() {
         fun isDecisionOverlayVisible(): Boolean =
             activeInstance?.overlayView != null
 
+        fun isOcrInFlight(): Boolean =
+            activeInstance?.ocrInFlight?.get() == true
+
+        fun backgroundOcrStatus(): String {
+            val service = activeInstance ?: return "idle"
+            return when {
+                service.backgroundOcrStartedAtMs > 0L -> "running"
+                service.backgroundOcrRefinementRequested -> "scheduled"
+                service.ocrInFlight.get() -> "primary"
+                else -> "idle"
+            }
+        }
+
         fun wasDecisionOverlayRecentlyShown(): Boolean {
             val service = activeInstance ?: return false
             val shownAt = service.lastOverlayShownAtMs
@@ -223,7 +236,7 @@ class OcrCaptureService : Service() {
                     "New Ride Detected session=${RideSessionManager.currentSessionId()}"
                 )
 
-                if (service.showCompactPendingOfferFromStore("accessibility_offer")) {
+                if (service.tryShowOverlayFromAccessibilityOffer("accessibility_offer")) {
                     if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
                         service.scheduleBackgroundOcrRefinement("accessibility_offer")
                     }
@@ -648,19 +661,9 @@ class OcrCaptureService : Service() {
     private fun processFreshAccessibilityOfferWithoutOcr(bitmap: Bitmap) {
         Log.d("TripValueOCR", "OCR_SKIPPED_A11Y_FRESH")
         AcceptanceDiagnostics.markOcrSkipped(this, "OCR_SKIPPED_A11Y_FRESH")
-        tryAccessibilityArabicOffer()?.let { accessibilityRide ->
-            Log.d(
-                "TripValueOCR",
-                "FAST_ACCESSIBILITY_OFFER_SKIP_OCR fare=${accessibilityRide.fare} " +
-                    "pickup=${accessibilityRide.pickup} trip=${accessibilityRide.trip}"
-            )
-            showParsedRideAfterCleanCapture(
-                accessibilityRide,
-                bitmap = bitmap,
-                fullResult = null,
-                ocrText = MyAccessibilityService.getLatestOfferScreenText()
-            )
-        } ?: showCompactPendingOfferFromStore("ocr_skipped_a11y_fresh")
+        if (!tryShowOverlayFromAccessibilityOffer("ocr_skipped_a11y_fresh", scheduleOcrFallback = false)) {
+            showCompactPendingOfferFromStore("ocr_skipped_a11y_fresh", scheduleOcrFallback = false)
+        }
         releaseOcrInFlight()
         if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
             scheduleBackgroundOcrRefinement("ocr_skipped_a11y_fresh")
@@ -686,6 +689,17 @@ class OcrCaptureService : Service() {
             return
         }
         if (!MyAccessibilityService.isOcrCaptureForegroundAllowed()) return
+
+        // Overlay-first: complete accessibility offer → paint immediately;
+        // primary path never waits for recognizer.process().
+        if (overlayView == null && overlayCloseView == null) {
+            if (tryShowOverlayFromAccessibilityOffer("pre_capture_a11y_complete", scheduleOcrFallback = false)) {
+                if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
+                    scheduleBackgroundOcrRefinement("pre_capture_a11y_complete")
+                }
+                return
+            }
+        }
 
         val ocrMinGapMs = PerformanceManager.getEffectiveOcrMinIntervalMs()
         if (ocrMinGapMs != null && lastOcrStartedAtMs > 0L) {
@@ -1340,14 +1354,17 @@ class OcrCaptureService : Service() {
     }
 
     /** Compact phones: single fast path from PendingRideStore on accessibility offer. */
-    private fun showCompactPendingOfferFromStore(source: String): Boolean {
+    private fun showCompactPendingOfferFromStore(
+        source: String,
+        scheduleOcrFallback: Boolean = true
+    ): Boolean {
         val pending = PendingRideStore.snapshotFresh()?.takeIf { !it.isReservation }
         if (pending == null) {
-            handler.post { captureAndAnalyze() }
+            if (scheduleOcrFallback) handler.post { captureAndAnalyze() }
             return false
         }
         if (pending.fare <= 0.0 || pending.pickup <= 0.0 || pending.trip <= 0.0) {
-            handler.post { captureAndAnalyze() }
+            if (scheduleOcrFallback) handler.post { captureAndAnalyze() }
             return false
         }
         val overlayVisible = overlayView != null || overlayCloseView != null
@@ -1398,41 +1415,42 @@ class OcrCaptureService : Service() {
     }
 
     /**
-     * Before primary full-screen OCR: show overlay when accessibility already
-     * has fare + both distances. Payment may resolve in background.
+     * Overlay-first path when accessibility already has fare + both distances.
+     * Never enters primary recognizer.process() — background OCR may follow.
      */
-    private fun tryEarlyAccessibilityOverlayBeforeOcr(bitmap: Bitmap): Boolean {
+    private fun tryShowOverlayFromAccessibilityOffer(
+        source: String,
+        scheduleOcrFallback: Boolean = true
+    ): Boolean {
         if (!MyAccessibilityService.hasSufficientFreshAccessibilityOffer()) {
             return false
         }
         tryAccessibilityArabicOffer()?.let { accessibilityRide ->
             Log.d(
                 "TripValueOCR",
-                "EARLY_A11Y_BEFORE_OCR fare=${accessibilityRide.fare} " +
+                "OVERLAY_FIRST_A11Y source=$source fare=${accessibilityRide.fare} " +
                     "pickup=${accessibilityRide.pickup} trip=${accessibilityRide.trip}"
             )
-            showParsedRideAfterCleanCapture(
-                accessibilityRide,
-                bitmap = bitmap,
-                fullResult = null,
-                ocrText = MyAccessibilityService.getLatestOfferScreenText()
-            )
-            releaseOcrInFlight()
-            if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
-                scheduleBackgroundOcrRefinement("early_a11y_before_ocr")
-            }
-            if (!bitmap.isRecycled) bitmap.recycle()
+            handleParsedRide(accessibilityRide)
             return true
         }
-        if (showCompactPendingOfferFromStore("early_a11y_before_ocr")) {
-            releaseOcrInFlight()
-            if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
-                scheduleBackgroundOcrRefinement("early_a11y_before_ocr")
-            }
-            if (!bitmap.isRecycled) bitmap.recycle()
-            return true
+        return showCompactPendingOfferFromStore(source, scheduleOcrFallback)
+    }
+
+    /**
+     * Before primary full-screen OCR: show overlay when accessibility already
+     * has fare + both distances. Payment may resolve in background.
+     */
+    private fun tryEarlyAccessibilityOverlayBeforeOcr(bitmap: Bitmap): Boolean {
+        if (!tryShowOverlayFromAccessibilityOffer("early_a11y_before_ocr", scheduleOcrFallback = false)) {
+            return false
         }
-        return false
+        releaseOcrInFlight()
+        if (BACKGROUND_OCR_REFINEMENT_ENABLED) {
+            scheduleBackgroundOcrRefinement("early_a11y_before_ocr")
+        }
+        if (!bitmap.isRecycled) bitmap.recycle()
+        return true
     }
 
     /** Non-compact phones: accessibility text is fast and reliable when present. */
@@ -2396,6 +2414,8 @@ class OcrCaptureService : Service() {
                 parsed.tripMinutes > evaluation.maxTripMinutes
         val isGood = rate >= evaluation.minimumRate && !timeRejected
 
+        AcceptanceDiagnostics.markTripValueCalculated(this, rate = rate, isGood = isGood)
+
         val key = offerPresentationKey(parsed)
         val now = System.currentTimeMillis()
 
@@ -2430,7 +2450,7 @@ class OcrCaptureService : Service() {
                 ocrText = ocrText,
                 bitmap = bitmap,
                 fullResult = fullResult,
-                blocking = parsed.fareTrust != FareTrust.ACCESSIBILITY
+                blocking = false
             )
             val resolvedCash = paymentOverlay ?: false
             val presentationRide = parsed.copy(isCashPayment = resolvedCash)
@@ -4989,7 +5009,7 @@ private fun preprocessAnchorBitmap(source: Bitmap, rectId: Int): Bitmap {
             bitmap = bitmap,
             fullResult = fullResult,
             reservationLayout = reservationLayout,
-            blocking = ride.fareTrust != FareTrust.ACCESSIBILITY
+            blocking = false
         )
         pendingOverlayAfterCapture = ride.copy(
             isCashPayment = resolvedCash ?: false,

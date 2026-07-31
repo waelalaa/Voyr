@@ -18,6 +18,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import com.example.tripvalue.performance.PipelinePerformanceSnapshot
 
 class MainActivity : FlutterActivity() {
 
@@ -105,6 +106,10 @@ class MainActivity : FlutterActivity() {
                         SecurityDiagnostics.collect(this),
                     )
                     result.success(AcceptanceDiagnostics.read(this))
+                }
+
+                "getPerformanceSnapshot" -> {
+                    result.success(PipelinePerformanceSnapshot.collect(this))
                 }
 
                 "clearAcceptanceDiagnostics" -> {

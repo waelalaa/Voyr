@@ -22,6 +22,7 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
   static const _secMarker = '| SEC_DIAGNOSTICS |';
 
   List<String> entries = const [];
+  Map<String, dynamic> performanceSnapshot = const {};
   bool loading = true;
   Timer? _autoRefreshTimer;
 
@@ -103,17 +104,84 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
       setState(() => loading = true);
     }
     try {
-      final result =
-          await _channel.invokeListMethod<String>('getAcceptanceDiagnostics') ??
-              const <String>[];
+      final results = await Future.wait<Object?>([
+        _channel.invokeListMethod<String>('getAcceptanceDiagnostics'),
+        _channel.invokeMethod<Map>('getPerformanceSnapshot'),
+      ]);
       if (!mounted) return;
       setState(() {
-        entries = result;
+        entries = (results[0] as List<Object?>?)
+                ?.whereType<String>()
+                .toList(growable: false) ??
+            const <String>[];
+        performanceSnapshot =
+            Map<String, dynamic>.from(results[1] as Map? ?? const {});
         loading = false;
       });
     } catch (_) {
       if (mounted && !silent) setState(() => loading = false);
     }
+  }
+
+  String? _snapshotString(String key) {
+    final value = performanceSnapshot[key];
+    if (value == null) return null;
+    final text = value.toString().trim();
+    return text.isEmpty ? null : text;
+  }
+
+  String _formatPerformanceSnapshot(bool ar) {
+    if (performanceSnapshot.isEmpty) {
+      return ar
+          ? 'لا توجد مقاييس أداء مباشرة بعد. انتظر عرض رحلة.'
+          : 'No live performance metrics yet. Wait for an offer overlay.';
+    }
+
+    String line(String labelEn, String labelAr, String? value) {
+      final label = ar ? labelAr : labelEn;
+      return '$label: ${value ?? (ar ? '—' : 'n/a')}';
+    }
+
+    String? snapshotMs(String key) {
+      final raw = performanceSnapshot[key];
+      if (raw == null) return null;
+      if (raw is num) return '${raw.round()} ms';
+      return raw.toString();
+    }
+
+    final buffer = StringBuffer()
+      ..writeln(line('Accessibility latency', 'زمن إمكانية الوصول', snapshotMs('accessibilityLatencyMs')))
+      ..writeln(line('OCR latency', 'زمن OCR', snapshotMs('ocrLatencyMs')))
+      ..writeln(line('Overlay latency', 'زمن الـ overlay', snapshotMs('overlayLatencyMs')))
+      ..writeln(line('Total pipeline', 'إجمالي المسار', snapshotMs('totalPipelineMs')))
+      ..writeln(line('Device tier', 'فئة الجهاز', _snapshotString('deviceTier')))
+      ..writeln(line('Performance profile', 'ملف الأداء', _snapshotString('performanceProfile')))
+      ..writeln(line('Adaptive params', 'المعاملات التكيفية', _snapshotString('adaptiveParams')))
+      ..writeln(
+        line(
+          'Skip OCR when a11y fresh',
+          'تخطي OCR عند اكتمال a11y',
+          _snapshotString('skipOcrWhenA11yFresh'),
+        ),
+      )
+      ..writeln(line('Skip-OCR decision', 'قرار تخطي OCR', _snapshotString('skipOcrDecision')))
+      ..writeln(line('Background OCR', 'OCR في الخلفية', _snapshotString('backgroundOcrStatus')))
+      ..writeln(line('OCR in flight', 'OCR قيد التشغيل', _snapshotString('ocrInFlight')));
+
+    final markers = performanceSnapshot['pipelineMarkers'];
+    if (markers is Map && markers.isNotEmpty) {
+      buffer.writeln(ar ? '--- علامات المسار ---' : '--- Pipeline markers ---');
+      for (final entry in markers.entries) {
+        final details = entry.value?.toString().trim();
+        buffer.writeln(
+          details == null || details.isEmpty
+              ? entry.key
+              : '${entry.key}: $details',
+        );
+      }
+    }
+
+    return buffer.toString().trim();
   }
 
   Future<void> _copy() async {
@@ -127,6 +195,11 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
         buffer.writeln(_formatEntry(entry));
         buffer.writeln();
       }
+    }
+    if (performanceSnapshot.isNotEmpty) {
+      buffer.writeln('===== Live Performance =====');
+      buffer.writeln(_formatPerformanceSnapshot(ar));
+      buffer.writeln();
     }
     if (partitioned.sec.isNotEmpty) {
       buffer.writeln('===== Security Diagnostics =====');
@@ -172,7 +245,12 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
     if (confirmed != true) return;
 
     await _channel.invokeMethod<bool>('clearAcceptanceDiagnostics');
-    if (mounted) setState(() => entries = const []);
+    if (mounted) {
+      setState(() {
+        entries = const [];
+        performanceSnapshot = const {};
+      });
+    }
   }
 
   Widget _sectionHeader(String title) {
@@ -288,9 +366,17 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> {
               ),
             ),
             const SizedBox(height: 16),
-            if (loading && entries.isEmpty)
+            _sectionHeader(
+              ar ? '===== أداء مباشر =====' : '===== Live Performance =====',
+            ),
+            _diagnosticsCard(
+              body: _formatPerformanceSnapshot(ar),
+              subtitle: ar ? 'يتحدث كل ثانيتين' : 'Refreshes every 2s',
+            ),
+            const SizedBox(height: 16),
+            if (loading && entries.isEmpty && performanceSnapshot.isEmpty)
               const Center(child: CircularProgressIndicator())
-            else if (entries.isEmpty)
+            else if (entries.isEmpty && performanceSnapshot.isEmpty)
               TvCard(
                 child: Text(
                   ar
