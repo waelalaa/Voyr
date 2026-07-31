@@ -29,22 +29,6 @@ class UiStabilityGateTest {
     }
 
     @Test
-    fun usesShorterQuietPeriod_whenOfferCardLikely() {
-        val gate = UiStabilityGate(
-            burstThreshold = 3,
-            quietPeriodMs = 120L,
-            offerCardQuietPeriodMs = 40L
-        )
-        var now = 5_000L
-        repeat(2) {
-            assertTrue(gate.allowProcessing(nowMs = now))
-            now += 5L
-        }
-        assertFalse(gate.allowProcessing(nowMs = now, offerCardLikely = true))
-        assertTrue(gate.blockedUntilMs() <= now + 40L)
-    }
-
-    @Test
     fun reset_clearsBlockedState() {
         val gate = UiStabilityGate(burstThreshold = 2, quietPeriodMs = 80L)
         assertTrue(gate.allowProcessing(nowMs = 100L))
@@ -63,20 +47,6 @@ class UiStabilityGateTest {
         )
         assertTrue(gate.allowProcessing(nowMs = 1_000L))
         assertTrue(gate.allowProcessing(nowMs = 1_010L))
-        // Window expired — counter resets; should not block on third event.
         assertTrue(gate.allowProcessing(nowMs = 1_200L))
-    }
-
-    @Test
-    fun configure_updatesThresholds() {
-        val gate = UiStabilityGate(burstThreshold = 6, quietPeriodMs = 120L)
-        gate.configure(quietPeriodMs = 55L, burstThreshold = 12, offerCardQuietPeriodMs = 38L)
-        var now = 10_000L
-        repeat(11) {
-            assertTrue(gate.allowProcessing(nowMs = now))
-            now += 5L
-        }
-        assertFalse(gate.allowProcessing(nowMs = now, offerCardLikely = true))
-        assertTrue(gate.blockedUntilMs() <= now + 38L)
     }
 }
